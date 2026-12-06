@@ -750,6 +750,19 @@ std::wstring unquoteString(std::wstring s) {
 	return s;
 }
 
+std::wstring unquoteMIString(std::wstring s) {
+	if (s.length() < 2 || s[0] != '\"' || s[s.length() - 1] != '\"')
+		return s;
+	// splitSpaceSeparatedParams() has already replaced \\ with \: only \" is left
+	std::wstring res;
+	for (size_t i = 1; i + 1 < s.length(); i++) {
+		if (s[i] == '\\' && s[i + 1] == '\"' && i + 2 < s.length())
+			i++;
+		res += s[i];
+	}
+	return res;
+}
+
 bool fileExists(std::wstring fname) {
 	HANDLE h = CreateFileW(fname.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (h == INVALID_HANDLE_VALUE)

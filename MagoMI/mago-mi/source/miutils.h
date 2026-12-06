@@ -399,6 +399,8 @@ public:
 
 bool fileExists(std::wstring fname);
 std::wstring unquoteString(std::wstring s);
+/// an MI argument without its quotes and with \" replaced by "; unquoted arguments as they are
+std::wstring unquoteMIString(std::wstring s);
 std::wstring quoteString(std::wstring s);
 std::wstring fixPathDelimiters(std::wstring s);
 std::wstring relativeToAbsolutePath(std::wstring s);
@@ -486,12 +488,15 @@ public:
 	std::wstring value;
 	int numChild;
 	bool inScope;
+	bool editable; // the value can be assigned (-var-assign)
+	int radix; // 10, or 16 for the hexadecimal format (-var-set-format)
+	std::wstring format; // the format set with -var-set-format
 	void dumpVariableInfo(WstringBuffer & buf, bool forUpdate, bool includeValue = true);
 	/// the evaluated value (NULL if not evaluated)
 	IDebugProperty2 * getProperty() { return prop; }
 	/// takes over a reference to the evaluated value
 	void setProperty(IDebugProperty2 * p);
-	VariableObject() : prop(NULL), numChild(0), inScope(true) {}
+	VariableObject() : prop(NULL), numChild(0), inScope(true), editable(false), radix(10), format(L"natural") {}
 	virtual ~VariableObject();
 };
 

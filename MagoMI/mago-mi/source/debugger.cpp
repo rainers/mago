@@ -247,13 +247,20 @@ void Debugger::onInputLine(std::wstring &s) {
 		handleVariableCommand(cmd);
 		break;
 	case CMD_VAR_SET_FORMAT:
-		handleVariableCommand(cmd);
+		handleVarSetFormatCommand(cmd);
+		break;
+	case CMD_VAR_ASSIGN:
+		handleVarAssignCommand(cmd);
 		break;
 	case CMD_VAR_LIST_CHILDREN:
 		handleVarListChildrenCommand(cmd);
 		break;
 	case CMD_VAR_INFO_PATH_EXPRESSION:
 	case CMD_VAR_EVALUATE_EXPRESSION:
+	case CMD_VAR_SHOW_ATTRIBUTES:
+	case CMD_VAR_INFO_TYPE:
+	case CMD_VAR_INFO_EXPRESSION:
+	case CMD_VAR_INFO_NUM_CHILDREN:
 		handleVarInfoCommand(cmd);
 		break;
 	case CMD_LIST_FEATURES:
@@ -369,6 +376,8 @@ static uint64_t nextVarId = 1;
 
 // timeout for evaluating expressions and reading values, milliseconds
 static const DWORD EVAL_TIMEOUT_MS = 5000;
+// variable objects are evaluated again at each -var-update: no side effects, no function calls
+static const EVALFLAGS VAR_EVAL_FLAGS = EVAL_NOSIDEEFFECTS | EVAL_NOFUNCEVAL;
 // no filter for IDebugProperty2::EnumChildren (mago doesn't use it)
 static const GUID noChildFilter = { 0 };
 // fields read for variable objects
@@ -450,6 +459,7 @@ static bool setVariableInfo(VariableObject * var, DEBUG_PROPERTY_INFO & info, ID
 	std::wstring fullName = fromBSTR(info.bstrFullName);
 	if (!fullName.empty())
 		var->pathExpr = fullName;
+	var->editable = (info.dwAttrib & (DBG_ATTRIB_VALUE_READONLY | DBG_ATTRIB_VALUE_ERROR)) == 0;
 	if (info.dwAttrib & DBG_ATTRIB_VALUE_ERROR) {
 		var->numChild = 0;
 		return false;
@@ -463,7 +473,7 @@ static bool setVariableInfo(VariableObject * var, DEBUG_PROPERTY_INFO & info, ID
 static bool readVariableInfo(IDebugProperty2 * prop, VariableObject * var, std::wstring & error) {
 	DEBUG_PROPERTY_INFO info;
 	memset(&info, 0, sizeof(info));
-	if (FAILED(prop->GetPropertyInfo(VAR_INFO_FIELDS, 10, EVAL_TIMEOUT_MS, NULL, 0, &info))) {
+	if (FAILED(prop->GetPropertyInfo(VAR_INFO_FIELDS, var->radix, EVAL_TIMEOUT_MS, NULL, 0, &info))) {
 		error = L"Cannot read value";
 		return false;
 	}
@@ -502,7 +512,7 @@ void Debugger::handleDataEvaluateExpressionCommand(MICommand & cmd) {
 		writeResultMessageRaw(cmd.requestId, L"done", L"value=\"4\"");
 		return;
 	}
-	std::wstring expr = cmd.unnamedValue(0);
+	std::wstring expr = unquoteMIString(cmd.unnamedValue(0));
 	DWORD threadId = cmd.threadId;
 	DWORD frameIndex = cmd.frameId;
 	// returns stack frame if found
@@ -512,7 +522,8 @@ void Debugger::handleDataEvaluateExpressionCommand(MICommand & cmd) {
 		return;
 	}
 	std::wstring error;
-	IDebugProperty2 * prop = evaluateInFrame(frame, expr, EVAL_NOFUNCEVAL, error);
+	// evaluated once, as in GDB: assignments are allowed
+	IDebugProperty2 * prop = evaluateInFrame(frame, expr, 0, error);
 	frame->Release();
 	if (prop) {
 		VariableObjectRef var = new VariableObject();
@@ -577,9 +588,14 @@ void Debugger::handleVariableCommand(MICommand & cmd) {
 
 	if (isVarCreate) {
 		std::wstring addr = cmd.unnamedValue(1);
-		std::wstring expr = cmd.unnamedValue(2);
-		if (name == L"-")
-			name = std::wstring(L"var") + toWstring(nextVarId++);
+		std::wstring expr = unquoteMIString(cmd.unnamedValue(2));
+		// "-": a name is given when the variable object is created
+		bool autoName = name == L"-";
+		if (autoName) {
+			while (_varList.find(std::wstring(L"var") + toWstring(nextVarId)).Get())
+				nextVarId++; // a name given by the client
+			name = std::wstring(L"var") + toWstring(nextVarId);
+		}
 		if (addr == L"*")
 			addr = frameId; // "@": a floating variable object, evaluated in the current frame
 		if (name.empty() || addr.empty() || expr.empty()) {
@@ -588,7 +604,8 @@ void Debugger::handleVariableCommand(MICommand & cmd) {
 			return;
 		}
 		std::wstring error;
-		IDebugProperty2 * prop = evaluateInFrame(frame, expr, EVAL_NOSIDEEFFECTS | EVAL_NOFUNCEVAL, error);
+		// evaluated again at each -var-update
+		IDebugProperty2 * prop = evaluateInFrame(frame, expr, VAR_EVAL_FLAGS, error);
 		frame->Release();
 		VariableObjectRef var = new VariableObject();
 		var->name = name;
@@ -603,6 +620,8 @@ void Debugger::handleVariableCommand(MICommand & cmd) {
 			return;
 		}
 		var->setProperty(prop);
+		if (autoName)
+			nextVarId++;
 		_varList.remove(name); // a variable object with the same name is replaced
 		_varList.push_back(var);
 		buf.append(L"^done");
@@ -636,15 +655,17 @@ void Debugger::handleVariableCommand(MICommand & cmd) {
 		int oldNumChild = var->numChild;
 		std::wstring error;
 		IDebugProperty2 * prop = var->frame == frameId || var->frame == L"@"
-			? evaluateInFrame(frame, var->pathExpr, EVAL_NOSIDEEFFECTS | EVAL_NOFUNCEVAL, error) : NULL;
+			? evaluateInFrame(frame, var->pathExpr, VAR_EVAL_FLAGS, error) : NULL;
 		// read into another object: an error result mustn't replace the type and the path
 		VariableObjectRef updated = new VariableObject();
 		updated->pathExpr = var->pathExpr;
+		updated->radix = var->radix;
 		if (prop && readVariableInfo(prop, updated.Get(), error)) {
 			var->type = updated->type;
 			var->value = updated->value;
 			var->pathExpr = updated->pathExpr;
 			var->numChild = updated->numChild;
+			var->editable = updated->editable;
 			var->setProperty(prop);
 			var->inScope = true;
 		} else {
@@ -704,7 +725,7 @@ void Debugger::handleVarListChildrenCommand(MICommand & cmd) {
 	}
 	ULONG count = 0;
 	IEnumDebugPropertyInfo2 * children = NULL;
-	if (var->getProperty() && SUCCEEDED(var->getProperty()->EnumChildren(VAR_INFO_FIELDS | DEBUGPROP_INFO_PROP, 10,
+	if (var->getProperty() && SUCCEEDED(var->getProperty()->EnumChildren(VAR_INFO_FIELDS | DEBUGPROP_INFO_PROP, var->radix,
 			noChildFilter, DBG_ATTRIB_ALL, NULL, EVAL_TIMEOUT_MS, &children)) && children)
 		children->GetCount(&count);
 	// children listed again replace the old ones
@@ -727,6 +748,8 @@ void Debugger::handleVarListChildrenCommand(MICommand & cmd) {
 		child->name = name + L"." + childNamePart(child->exp);
 		child->frame = var->frame;
 		child->expr = child->exp;
+		child->radix = var->radix; // the parent's format
+		child->format = var->format;
 		IDebugProperty2 * prop = info.pProperty;
 		info.pProperty = NULL; // taken by the child
 		// a value that can't be read (an error message) counts as out of scope, as after -var-update
@@ -776,8 +799,141 @@ void Debugger::handleVarInfoCommand(MICommand & cmd) {
 	buf.append(L"^done");
 	if (cmd.commandName == L"-var-info-path-expression")
 		buf.appendStringParam(L"path_expr", var->pathExpr);
+	else if (cmd.commandName == L"-var-show-attributes")
+		buf.appendStringParam(L"attr", var->editable ? L"editable" : L"noneditable");
+	else if (cmd.commandName == L"-var-info-type")
+		buf.appendStringParam(L"type", var->type);
+	else if (cmd.commandName == L"-var-info-expression") {
+		buf.appendStringParam(L"lang", L"D");
+		buf.appendStringParam(L"exp", var->exp);
+	} else if (cmd.commandName == L"-var-info-num-children")
+		buf.appendStringParam(L"numchild", toWstring(var->numChild));
 	else
 		buf.appendStringParam(L"value", var->value);
+	writeStdout(buf.wstr());
+}
+
+// the stack frame of a variable object: the one its frame id names (thread, depth from the bottom of the stack and
+// function), the command's frame for a floating one; the caller releases it; NULL if the frame isn't on the stack
+IDebugStackFrame2 * Debugger::getVariableFrame(VariableObject * var, MICommand & cmd) {
+	if (var->frame == L"@")
+		return getStackFrame(cmd.threadId, cmd.frameId);
+	size_t colon1 = var->frame.find(L':');
+	size_t colon2 = colon1 == std::wstring::npos ? std::wstring::npos : var->frame.find(L':', colon1 + 1);
+	uint64_t threadId = 0;
+	uint64_t depth = 0;
+	if (colon2 == std::wstring::npos || !toUlong(var->frame.substr(0, colon1), threadId)
+			|| !toUlong(var->frame.substr(colon1 + 1, colon2 - colon1 - 1), depth) || !threadId)
+		return NULL;
+	IDebugThread2 * thread = findThreadById((DWORD)threadId);
+	if (!thread)
+		return NULL;
+	ULONG count = 0;
+	IDebugStackFrame2 * top = getStackFrame(thread, 0, &count);
+	if (top)
+		top->Release();
+	if (depth == 0 || depth > count)
+		return NULL;
+	IDebugStackFrame2 * frame = getStackFrame(thread, (unsigned)(count - depth));
+	if (frame && getFrameId(thread, frame, (ULONG)depth) != var->frame) {
+		frame->Release(); // another function at that depth now
+		return NULL;
+	}
+	return frame;
+}
+
+// called to handle -var-assign command: assigns the value of an expression to a variable object
+void Debugger::handleVarAssignCommand(MICommand & cmd) {
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	std::wstring name = cmd.unnamedValue(0);
+	std::wstring expr = unquoteMIString(cmd.unnamedValue(1));
+	VariableObjectRef var = _varList.find(name);
+	if (!var.Get()) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"No variable ") + quoteString(name));
+		return;
+	}
+	if (expr.empty()) {
+		writeErrorMessage(cmd.requestId, L"-var-assign: Usage: NAME EXPRESSION");
+		return;
+	}
+	if (!var->editable || !var->inScope) {
+		writeErrorMessage(cmd.requestId, L"-var-assign: Variable object is not editable");
+		return;
+	}
+	if (!_paused || _stopped) {
+		writeErrorMessage(cmd.requestId, L"Cannot assign variables of a running or terminated process");
+		return;
+	}
+	IDebugStackFrame2 * frame = getVariableFrame(var.Get(), cmd);
+	if (!frame) {
+		writeErrorMessage(cmd.requestId, L"-var-assign: the frame of the variable object is not on the stack");
+		return;
+	}
+	// assigned as the evaluator's own SetValueAsString does, with side effects allowed
+	std::wstring error;
+	IDebugProperty2 * assigned = evaluateInFrame(frame, L"(" + var->pathExpr + L") = (" + expr + L")", 0, error);
+	VariableObjectRef result = new VariableObject();
+	result->radix = var->radix;
+	bool ok = assigned && readVariableInfo(assigned, result.Get(), error);
+	if (assigned)
+		assigned->Release();
+	if (!ok) {
+		frame->Release();
+		writeErrorMessage(cmd.requestId, error.empty() ? std::wstring(L"Cannot assign ") + quoteString(expr) : error);
+		return;
+	}
+	// the new value of the variable object (else the value of the assignment); its number of children is left
+	// for -var-update to report
+	std::wstring newValue = result->value;
+	VariableObjectRef reread = new VariableObject();
+	reread->radix = var->radix;
+	reread->pathExpr = var->pathExpr;
+	IDebugProperty2 * prop = evaluateInFrame(frame, var->pathExpr, VAR_EVAL_FLAGS, error);
+	frame->Release();
+	if (prop && readVariableInfo(prop, reread.Get(), error)) {
+		newValue = reread->value;
+		var->setProperty(prop);
+	} else if (prop) {
+		prop->Release();
+	}
+	var->value = newValue;
+	buf.append(L"^done");
+	buf.appendStringParam(L"value", var->value);
+	writeStdout(buf.wstr());
+}
+
+// called to handle -var-set-format command: natural and decimal, or hexadecimal values
+void Debugger::handleVarSetFormatCommand(MICommand & cmd) {
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	std::wstring name = cmd.unnamedValue(0);
+	std::wstring format = cmd.unnamedValue(1);
+	VariableObjectRef var = _varList.find(name);
+	if (!var.Get()) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"No variable ") + quoteString(name));
+		return;
+	}
+	int radix;
+	if (format == L"natural" || format == L"decimal")
+		radix = 10;
+	else if (format == L"hexadecimal")
+		radix = 16;
+	else {
+		writeErrorMessage(cmd.requestId, std::wstring(L"Unsupported format: ") + format);
+		return;
+	}
+	var->radix = radix;
+	var->format = format;
+	// the value of the last evaluation in the new format (the memory is read: only while paused)
+	std::wstring error;
+	VariableObjectRef result = new VariableObject();
+	result->radix = radix;
+	if (_paused && !_stopped && var->getProperty() && readVariableInfo(var->getProperty(), result.Get(), error))
+		var->value = result->value;
+	buf.append(L"^done");
+	buf.appendStringParam(L"format", format);
+	buf.appendStringParam(L"value", var->value);
 	writeStdout(buf.wstr());
 }
 
