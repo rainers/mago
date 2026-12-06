@@ -829,6 +829,10 @@ namespace MagoST
 
         releaseFindLineEnumLineNumbers();
 
+        // the cached symbols are DIA objects too: release them while msdia140.dll is loaded (FreeLibrary below)
+        mSymbolCache.clear();
+        mSymbolCacheMap.clear();
+
         if ( mGlobal ) 
         {
             mGlobal->Release();
