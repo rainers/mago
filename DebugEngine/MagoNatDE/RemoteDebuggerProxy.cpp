@@ -451,7 +451,13 @@ Error:
         if ( coreProc.Get() == NULL )
             return E_OUTOFMEMORY;
 
-        hr = LaunchNoException( cmdLaunchInfo, cmdProcInfo );
+        hr = LaunchNoException( cmdLaunchInfo, launchInfo->PseudoConsole, cmdProcInfo );
+        if ( hr == HRESULT_FROM_WIN32( RPC_S_PROCNUM_OUT_OF_RANGE ) && launchInfo->PseudoConsole != NULL )
+        {
+            // an older agent without pseudo consoles: a console window instead
+            cmdLaunchInfo.Flags |= MagoRemote_PFlags_NewConsole;
+            hr = LaunchNoException( cmdLaunchInfo, NULL, cmdProcInfo );
+        }
         if ( FAILED( hr ) )
             return hr;
 
@@ -481,16 +487,24 @@ Error:
     // Can't use __try in functions that require object unwinding. So, pull the call out.
     HRESULT RemoteDebuggerProxy::LaunchNoException( 
         MagoRemote_LaunchInfo& cmdLaunchInfo, 
+        const wchar_t* pseudoConsole,
         MagoRemote_ProcInfo& cmdProcInfo )
     {
         HRESULT hr = S_OK;
 
         __try
         {
-            hr = MagoRemoteCmd_Launch( 
-                GetContextHandle(),
-                &cmdLaunchInfo,
-                &cmdProcInfo );
+            if ( pseudoConsole != NULL )
+                hr = MagoRemoteCmd_LaunchPseudoConsole( 
+                    GetContextHandle(),
+                    &cmdLaunchInfo,
+                    pseudoConsole,
+                    &cmdProcInfo );
+            else
+                hr = MagoRemoteCmd_Launch( 
+                    GetContextHandle(),
+                    &cmdLaunchInfo,
+                    &cmdProcInfo );
         }
         __except ( CommonRpcExceptionFilter( RpcExceptionCode() ) )
         {

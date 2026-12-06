@@ -253,7 +253,8 @@ void Debugger::onInputLine(std::wstring &s) {
 		{
 			WstringBuffer buf;
 			buf.appendUlongIfNonEmpty(cmd.requestId);
-			buf.append(L"^done,features=[\"frozen - varobjs\",\"pending - breakpoints\",\"thread-info\"]");
+			// pseudo-console: -inferior-tty-set pseudo-console:COLSxROWS;INPUT-PIPE;OUTPUT-PIPE
+			buf.append(L"^done,features=[\"frozen - varobjs\",\"pending - breakpoints\",\"thread-info\",\"pseudo-console\"]");
 			//,\"breakpoint-notifications\",\"undefined-command-error-code\",\"exec-run-start-option\"
 			writeStdout(buf.wstr());
 		}

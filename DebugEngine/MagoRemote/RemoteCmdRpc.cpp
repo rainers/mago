@@ -459,10 +459,11 @@ HRESULT ToWireProcess( IProcess* process, MagoRemote_ProcInfo* procInfo )
     return S_OK;
 }
 
-HRESULT MagoRemoteCmd_Launch( 
-    /* [in] */ HCTXCMD hContext,
-    /* [in] */ MagoRemote_LaunchInfo *launchInfo,
-    /* [out] */ MagoRemote_ProcInfo *procInfo)
+static HRESULT LaunchInternal( 
+    HCTXCMD hContext,
+    MagoRemote_LaunchInfo *launchInfo,
+    const wchar_t* pseudoConsole,
+    MagoRemote_ProcInfo *procInfo)
 {
     if ( hContext == NULL || launchInfo == NULL || procInfo == NULL )
         return E_INVALIDARG;
@@ -481,6 +482,7 @@ HRESULT MagoRemoteCmd_Launch(
         execLaunchInfo.NewConsole = true;
     if ( (launchInfo->Flags & MagoRemote_PFlags_Suspend) != 0 )
         execLaunchInfo.Suspend = true;
+    execLaunchInfo.PseudoConsole = pseudoConsole;
 
     hr = context->Session->ExecThread.Launch( &execLaunchInfo, process.Ref() );
     if ( FAILED( hr ) )
@@ -503,6 +505,23 @@ Error:
             context->Session->ExecThread.Terminate( process.Get() );
     }
     return hr;
+}
+
+HRESULT MagoRemoteCmd_Launch( 
+    /* [in] */ HCTXCMD hContext,
+    /* [in] */ MagoRemote_LaunchInfo *launchInfo,
+    /* [out] */ MagoRemote_ProcInfo *procInfo)
+{
+    return LaunchInternal( hContext, launchInfo, NULL, procInfo );
+}
+
+HRESULT MagoRemoteCmd_LaunchPseudoConsole( 
+    /* [in] */ HCTXCMD hContext,
+    /* [in] */ MagoRemote_LaunchInfo *launchInfo,
+    /* [string][in] */ const wchar_t *pseudoConsole,
+    /* [out] */ MagoRemote_ProcInfo *procInfo)
+{
+    return LaunchInternal( hContext, launchInfo, pseudoConsole, procInfo );
 }
 
 HRESULT MagoRemoteCmd_Attach( 

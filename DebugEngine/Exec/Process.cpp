@@ -11,6 +11,7 @@
 #include "Thread.h"
 #include "Iter.h"
 #include "Module.h"
+#include "PseudoConsole.h"
 
 
 Process::Process( CreateMethod way, HANDLE hProcess, uint32_t id, const wchar_t* exePath )
@@ -31,7 +32,8 @@ Process::Process( CreateMethod way, HANDLE hProcess, uint32_t id, const wchar_t*
     mStopped( false ),
     mStarted( false ),
     mSuspendCount( 0 ),
-    mOSMod( NULL )
+    mOSMod( NULL ),
+    mPseudoConsole( NULL )
 {
     _ASSERT( hProcess != NULL );
     _ASSERT( id != 0 );
@@ -43,6 +45,8 @@ Process::Process( CreateMethod way, HANDLE hProcess, uint32_t id, const wchar_t*
 Process::~Process()
 {
     DeleteCriticalSection( &mLock );
+
+    PseudoConsole::CloseWhenProcessEnds( mPseudoConsole, mhProcess );
 
     if ( mMachine != NULL )
     {
@@ -197,6 +201,16 @@ bool Process::IsDeleted()
 void Process::SetDeleted()
 {
     mDeleted = true;
+
+    // the process has ended or is no longer debugged: its console is closed when the process ends, then the
+    // output pipe is closed after the rest of the output
+    PseudoConsole::CloseWhenProcessEnds( mPseudoConsole, mhProcess );
+    mPseudoConsole = NULL;
+}
+
+void Process::SetPseudoConsole( void* pseudoConsole )
+{
+    mPseudoConsole = pseudoConsole;
 }
 
 bool Process::IsTerminating()

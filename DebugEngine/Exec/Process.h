@@ -49,6 +49,7 @@ private:
     int32_t         mSuspendCount;
     ShortDebugEvent mLastEvent;
     Module*         mOSMod;
+    void*           mPseudoConsole;
 
     ThreadList      mThreads;
 
@@ -99,6 +100,8 @@ public:
     void            SetImageBase( Address address );
     void            SetImageSize( uint32_t size );
     HANDLE          GetLaunchedSuspendedThread();
+    // the pseudo console (PseudoConsole.h) the process was launched in; closed when the process is deleted
+    void            SetPseudoConsole( void* pseudoConsole );
     void            SetLaunchedSuspendedThread( HANDLE hThread );
     void            SetStopped( bool value );
     void            SetDeleted();

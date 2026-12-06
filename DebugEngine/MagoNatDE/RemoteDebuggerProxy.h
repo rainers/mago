@@ -133,6 +133,7 @@ namespace Mago
         HCTXCMD GetContextHandle();
         HRESULT LaunchNoException( 
             MagoRemote_LaunchInfo& cmdLaunchInfo, 
+            const wchar_t* pseudoConsole,
             MagoRemote_ProcInfo& cmdProcInfo );
         HRESULT AttachNoException( 
             uint32_t pid, 
