@@ -249,6 +249,13 @@ void Debugger::onInputLine(std::wstring &s) {
 	case CMD_VAR_SET_FORMAT:
 		handleVariableCommand(cmd);
 		break;
+	case CMD_VAR_LIST_CHILDREN:
+		handleVarListChildrenCommand(cmd);
+		break;
+	case CMD_VAR_INFO_PATH_EXPRESSION:
+	case CMD_VAR_EVALUATE_EXPRESSION:
+		handleVarInfoCommand(cmd);
+		break;
 	case CMD_LIST_FEATURES:
 		{
 			WstringBuffer buf;
@@ -360,6 +367,133 @@ void Debugger::onInputLine(std::wstring &s) {
 
 static uint64_t nextVarId = 1;
 
+// timeout for evaluating expressions and reading values, milliseconds
+static const DWORD EVAL_TIMEOUT_MS = 5000;
+// no filter for IDebugProperty2::EnumChildren (mago doesn't use it)
+static const GUID noChildFilter = { 0 };
+// fields read for variable objects
+static const DEBUGPROP_INFO_FLAGS VAR_INFO_FIELDS = DEBUGPROP_INFO_NAME | DEBUGPROP_INFO_FULLNAME | DEBUGPROP_INFO_TYPE
+	| DEBUGPROP_INFO_VALUE | DEBUGPROP_INFO_ATTRIB | DEBUGPROP_INFO_VALUE_AUTOEXPAND;
+
+// frees the strings and the property of a DEBUG_PROPERTY_INFO
+static void freePropertyInfo(DEBUG_PROPERTY_INFO & info) {
+	if (info.bstrName) SysFreeString(info.bstrName);
+	if (info.bstrFullName) SysFreeString(info.bstrFullName);
+	if (info.bstrType) SysFreeString(info.bstrType);
+	if (info.bstrValue) SysFreeString(info.bstrValue);
+	if (info.pProperty) info.pProperty->Release();
+	memset(&info, 0, sizeof(info));
+}
+
+// the frame of variable objects created for the current frame: its thread, its depth from the bottom of the stack
+// and its function, which stay the same while the program steps in it (the code address changes, and mago doesn't
+// report stack ranges of frames); a recursive call is another frame
+static std::wstring getFrameId(IDebugThread2 * thread, IDebugStackFrame2 * frame, ULONG depth) {
+	DWORD threadId = 0;
+	thread->GetThreadId(&threadId);
+	std::wstring res = toWstring((uint64_t)threadId) + L":" + toWstring((uint64_t)depth) + L":";
+	IDebugCodeContext2 * code = NULL;
+	if (SUCCEEDED(frame->GetCodeContext(&code)) && code) {
+		CONTEXT_INFO info;
+		memset(&info, 0, sizeof(info));
+		if (SUCCEEDED(code->GetInfo(CIF_FUNCTION, &info)))
+			res += fromBSTR(info.bstrFunction);
+		code->Release();
+	}
+	return res;
+}
+
+// evaluates an expression in a stack frame with mago's expression evaluator; returns the value (the caller releases
+// it), or NULL with the error message in `error`
+static IDebugProperty2 * evaluateInFrame(IDebugStackFrame2 * frame, const std::wstring & expr, EVALFLAGS flags, std::wstring & error) {
+	IDebugExpressionContext2 * context = NULL;
+	if (FAILED(frame->GetExpressionContext(&context)) || !context) {
+		error = L"No expression context";
+		return NULL;
+	}
+	IDebugExpression2 * parsed = NULL;
+	BSTR parseError = NULL;
+	UINT errorPos = 0;
+	HRESULT hr = context->ParseText(expr.c_str(), PARSE_EXPRESSION, 10, &parsed, &parseError, &errorPos);
+	context->Release();
+	std::wstring parseErrorText = fromBSTR(parseError);
+	if (FAILED(hr) || !parsed) {
+		error = parseErrorText.empty() ? std::wstring(L"Cannot parse ") + expr : parseErrorText;
+		return NULL;
+	}
+	IDebugProperty2 * prop = NULL;
+	hr = parsed->EvaluateSync(flags, EVAL_TIMEOUT_MS, NULL, &prop);
+	parsed->Release();
+	if (FAILED(hr) || !prop) {
+		error = std::wstring(L"Cannot evaluate ") + expr;
+		return NULL;
+	}
+	return prop;
+}
+
+// the number of children of a value
+static int countChildren(IDebugProperty2 * prop) {
+	IEnumDebugPropertyInfo2 * children = NULL;
+	ULONG count = 0;
+	if (SUCCEEDED(prop->EnumChildren(DEBUGPROP_INFO_NAME, 10, noChildFilter, DBG_ATTRIB_ALL, NULL, EVAL_TIMEOUT_MS, &children)) && children) {
+		children->GetCount(&count);
+		children->Release();
+	}
+	return (int)count;
+}
+
+// sets the type, value, path expression and number of children of a variable object from the info of its value
+// (the info's strings are taken); returns false if the value is an error (its message is the variable's value)
+static bool setVariableInfo(VariableObject * var, DEBUG_PROPERTY_INFO & info, IDebugProperty2 * prop) {
+	var->type = fromBSTR(info.bstrType);
+	var->value = fromBSTR(info.bstrValue);
+	std::wstring fullName = fromBSTR(info.bstrFullName);
+	if (!fullName.empty())
+		var->pathExpr = fullName;
+	if (info.dwAttrib & DBG_ATTRIB_VALUE_ERROR) {
+		var->numChild = 0;
+		return false;
+	}
+	var->numChild = (info.dwAttrib & DBG_ATTRIB_OBJ_IS_EXPANDABLE) && prop ? countChildren(prop) : 0;
+	return true;
+}
+
+// reads the type, value, path expression and number of children of an evaluated value into a variable object;
+// returns false (with the message in `error`) if the value is an evaluation error
+static bool readVariableInfo(IDebugProperty2 * prop, VariableObject * var, std::wstring & error) {
+	DEBUG_PROPERTY_INFO info;
+	memset(&info, 0, sizeof(info));
+	if (FAILED(prop->GetPropertyInfo(VAR_INFO_FIELDS, 10, EVAL_TIMEOUT_MS, NULL, 0, &info))) {
+		error = L"Cannot read value";
+		return false;
+	}
+	bool ok = setVariableInfo(var, info, prop);
+	if (!ok)
+		error = var->value;
+	freePropertyInfo(info);
+	return ok;
+}
+
+// the exp of a child (its name among the children): GDB's form "3" for the array element "[3]"
+static std::wstring childExp(const std::wstring & name) {
+	if (name.length() > 2 && name[0] == '[' && name[name.length() - 1] == ']') {
+		std::wstring index = name.substr(1, name.length() - 2);
+		uint64_t n = 0;
+		if (toUlong(index, n))
+			return index;
+	}
+	return name;
+}
+
+// a part of a variable object name made from a child's exp: no spaces or dots (the separator of child names)
+static std::wstring childNamePart(const std::wstring & exp) {
+	std::wstring res = exp;
+	for (size_t i = 0; i < res.length(); i++)
+		if (res[i] == '.' || res[i] == ' ' || res[i] == '\t' || res[i] == '"')
+			res[i] = '_';
+	return res;
+}
+
 // called to handle -data-evaluate-expression command
 void Debugger::handleDataEvaluateExpressionCommand(MICommand & cmd) {
 	WstringBuffer buf;
@@ -377,37 +511,42 @@ void Debugger::handleDataEvaluateExpressionCommand(MICommand & cmd) {
 		writeErrorMessage(cmd.requestId, L"cannot find specified thread or stack frame");
 		return;
 	}
-	StackFrameInfo frameInfo;
-	//bool hasContext = 
-	getThreadFrameContext(findThreadById(threadId), &frameInfo); // == 1;
-	LocalVariableList list;
-	if (frame && getLocalVariables(frame, list, true)) {
-		for (unsigned i = 0; i < list.size(); i++) {
-			if (list[i]->varName != expr)
-				continue;
+	std::wstring error;
+	IDebugProperty2 * prop = evaluateInFrame(frame, expr, EVAL_NOFUNCEVAL, error);
+	frame->Release();
+	if (prop) {
+		VariableObjectRef var = new VariableObject();
+		bool ok = readVariableInfo(prop, var.Get(), error);
+		prop->Release();
+		if (ok) {
 			buf.append(L"^done");
-			buf.appendStringParam(L"value", list[i]->varValue);
+			buf.appendStringParam(L"value", var->value);
 			writeStdout(buf.wstr());
 			return;
 		}
 	}
-	writeErrorMessage(cmd.requestId, std::wstring(L"Cannot evaluate ") + quoteString(expr));
+	writeErrorMessage(cmd.requestId, error.empty() ? std::wstring(L"Cannot evaluate ") + quoteString(expr) : error);
 }
 
 // called to handle variable commands
 void Debugger::handleVariableCommand(MICommand & cmd) {
 	WstringBuffer buf;
 	buf.appendUlongIfNonEmpty(cmd.requestId);
-	VariableObjectRef var;
 	std::wstring name = cmd.unnamedValue(0);
-	std::wstring addr = L"*";
-	std::wstring expr;
 
-	int varIndex = -1;
 	if (cmd.commandName == L"-var-delete") {
-		var = _varList.find(name, &varIndex);
-		if (varIndex >= 0) {
-			_varList.erase(_varList.begin() + varIndex);
+		// -c deletes only the children
+		if (name == L"-c") {
+			name = cmd.unnamedValue(1);
+			if (_varList.find(name).Get()) {
+				_varList.removeChildren(name);
+				buf.append(L"^done");
+				writeStdout(buf.wstr());
+				return;
+			}
+		}
+		// deleting a variable object deletes its children too
+		else if (_varList.remove(name)) {
 			buf.append(L"^done");
 			writeStdout(buf.wstr());
 			return;
@@ -417,99 +556,228 @@ void Debugger::handleVariableCommand(MICommand & cmd) {
 	}
 	bool isVarCreate = cmd.commandName == L"-var-create";
 	bool isVarUpdate = cmd.commandName == L"-var-update";
-	VariableObjectList updatedVarsList;
-
-	if (isVarCreate) {
-		name = cmd.unnamedValue(0);
-		addr = cmd.unnamedValue(1);
-		expr = cmd.unnamedValue(2);
-		if (name == L"-")
-			name = std::wstring(L"var") + toWstring(nextVarId++);
+	if (!isVarCreate && !isVarUpdate) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"Not supported: ") + cmd.commandName);
+		return;
+	}
+	if (!_paused || _stopped) {
+		writeErrorMessage(cmd.requestId, L"Cannot evaluate variables of a running or terminated process");
+		return;
 	}
 
-	DWORD threadId = cmd.threadId;
-	DWORD frameIndex = cmd.frameId;
 	// returns stack frame if found
-	IDebugStackFrame2 * frame = getStackFrame(threadId, frameIndex);
+	IDebugThread2 * thread = findThreadById(cmd.threadId);
+	ULONG frameCount = 0;
+	IDebugStackFrame2 * frame = thread ? getStackFrame(thread, cmd.frameId, &frameCount) : NULL;
 	if (!frame) {
 		writeErrorMessage(cmd.requestId, L"cannot find specified thread or stack frame");
 		return;
 	}
-	StackFrameInfo frameInfo;
-	//bool hasContext = 
-	getThreadFrameContext(findThreadById(threadId), &frameInfo); // == 1;
-	if (addr == L"*") {
-		addr = frameInfo.address;
-	}
+	std::wstring frameId = getFrameId(thread, frame, frameCount - cmd.frameId);
 
-	if (isVarUpdate) {
-		name = cmd.unnamedValue(0);
-	}
-	bool allVars = isVarUpdate && name == L"*";
-	if (isVarUpdate) {
-		if (!allVars) {
-			var = _varList.find(name, &varIndex);
-			if (varIndex == -1) {
-				writeErrorMessage(cmd.requestId, std::wstring(L"No variable ") + quoteString(name));
-				return;
-			}
-			expr = var->expr;
-		}
-	}
-
-
-	LocalVariableList list;
-	bool found = false;
-	if (isVarCreate)
-		var = new VariableObject();
-	if (frame && getLocalVariables(frame, list, true)) {
-		for (unsigned i = 0; i < list.size(); i++) {
-			if (!allVars && list[i]->varName != expr)
-				continue;
-			found = true;
-			if (allVars)
-				var = _varList.find(addr, list[i]->varName);
-			if (var.Get()) {
-				var->type = list[i]->varType;
-				var->value = list[i]->varValue;
-				if (isVarUpdate)
-					var->inScope = var->frame == addr;
-				updatedVarsList.push_back(var);
-				if (!allVars)
-					break;
-			}
-		}
-	}
-
-	if (!found && allVars == false) {
-		writeErrorMessage(cmd.requestId, std::wstring(L"No symbol ") + quoteString(expr));
-		return;
-	}
-
-	if (isVarCreate && (name.empty() || addr.empty() || expr.empty())) {
-		writeErrorMessage(cmd.requestId, L"Invalid -var-create command");
-		return;
-	}
-	buf.append(L"^done");
 	if (isVarCreate) {
+		std::wstring addr = cmd.unnamedValue(1);
+		std::wstring expr = cmd.unnamedValue(2);
+		if (name == L"-")
+			name = std::wstring(L"var") + toWstring(nextVarId++);
+		if (addr == L"*")
+			addr = frameId; // "@": a floating variable object, evaluated in the current frame
+		if (name.empty() || addr.empty() || expr.empty()) {
+			frame->Release();
+			writeErrorMessage(cmd.requestId, L"Invalid -var-create command");
+			return;
+		}
+		std::wstring error;
+		IDebugProperty2 * prop = evaluateInFrame(frame, expr, EVAL_NOSIDEEFFECTS | EVAL_NOFUNCEVAL, error);
+		frame->Release();
+		VariableObjectRef var = new VariableObject();
 		var->name = name;
 		var->frame = addr;
 		var->expr = expr;
-		_varList.push_back(var);
-		var->dumpVariableInfo(buf, false);
-	}
-	else if (isVarUpdate) {
-		buf.append(L",changelist=[");
-		for (unsigned i = 0; i < updatedVarsList.size(); i++) {
-			var = updatedVarsList[i];
-			if (i > 0)
-				buf.append(L",");
-			buf.append(L"{");
-			var->dumpVariableInfo(buf, true);
-			buf.append(L"}");
+		var->exp = expr;
+		var->pathExpr = expr;
+		if (!prop || !readVariableInfo(prop, var.Get(), error)) {
+			if (prop)
+				prop->Release();
+			writeErrorMessage(cmd.requestId, error);
+			return;
 		}
-		buf.append(L"]");
+		var->setProperty(prop);
+		_varList.remove(name); // a variable object with the same name is replaced
+		_varList.push_back(var);
+		buf.append(L"^done");
+		var->dumpVariableInfo(buf, false);
+		buf.appendStringParam(L"has_more", L"0");
+		writeStdout(buf.wstr());
+		return;
 	}
+
+	// -var-update: the values are evaluated again (by their path expressions), changed ones are listed
+	bool allVars = name == L"*";
+	std::wstring childPrefix = name + L".";
+	VariableObjectRef single;
+	if (!allVars) {
+		single = _varList.find(name);
+		if (!single.Get()) {
+			frame->Release();
+			writeErrorMessage(cmd.requestId, std::wstring(L"No variable ") + quoteString(name));
+			return;
+		}
+	}
+	buf.append(L"^done,changelist=[");
+	bool first = true;
+	for (size_t i = 0; i < _varList.size(); i++) {
+		VariableObjectRef var = _varList[i];
+		// a variable object and its children
+		if (!allVars && var.Get() != single.Get() && var->name.compare(0, childPrefix.length(), childPrefix) != 0)
+			continue;
+		std::wstring oldValue = var->value;
+		bool wasInScope = var->inScope;
+		int oldNumChild = var->numChild;
+		std::wstring error;
+		IDebugProperty2 * prop = var->frame == frameId || var->frame == L"@"
+			? evaluateInFrame(frame, var->pathExpr, EVAL_NOSIDEEFFECTS | EVAL_NOFUNCEVAL, error) : NULL;
+		// read into another object: an error result mustn't replace the type and the path
+		VariableObjectRef updated = new VariableObject();
+		updated->pathExpr = var->pathExpr;
+		if (prop && readVariableInfo(prop, updated.Get(), error)) {
+			var->type = updated->type;
+			var->value = updated->value;
+			var->pathExpr = updated->pathExpr;
+			var->numChild = updated->numChild;
+			var->setProperty(prop);
+			var->inScope = true;
+		} else {
+			if (prop)
+				prop->Release();
+			var->setProperty(NULL); // its children can't be listed from the old value
+			var->inScope = false;
+		}
+		if (var->value == oldValue && var->inScope == wasInScope && var->numChild == oldNumChild)
+			continue;
+		if (var->numChild != oldNumChild)
+			_varList.removeChildren(var->name); // listed again when needed
+		if (!first)
+			buf.append(L",");
+		first = false;
+		buf.append(L"{");
+		var->dumpVariableInfo(buf, true, cmd.printLevel != PRINT_NO_VALUES);
+		if (var->numChild != oldNumChild)
+			buf.appendStringParam(L"new_num_children", toWstring(var->numChild));
+		buf.appendStringParam(L"has_more", L"0");
+		buf.append(L"}");
+	}
+	buf.append(L"]");
+	frame->Release();
+	writeStdout(buf.wstr());
+}
+
+// called to handle -var-list-children command
+void Debugger::handleVarListChildrenCommand(MICommand & cmd) {
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	std::wstring name = cmd.unnamedValue(0);
+	VariableObjectRef var = _varList.find(name);
+	if (!var.Get()) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"No variable ") + quoteString(name));
+		return;
+	}
+	if (!_paused || _stopped) {
+		writeErrorMessage(cmd.requestId, L"Cannot list children of variables of a running or terminated process");
+		return;
+	}
+	uint64_t from = 0;
+	uint64_t to = UINT64_MAX;
+	if (cmd.unnamedValues.size() >= 3) {
+		std::wstring fromText = cmd.unnamedValue(1);
+		std::wstring toText = cmd.unnamedValue(2);
+		// a negative bound means all children, as in GDB
+		bool all = (!fromText.empty() && fromText[0] == '-') || (!toText.empty() && toText[0] == '-');
+		if (!all && (!toUlong(fromText, from) || !toUlong(toText, to))) {
+			writeErrorMessage(cmd.requestId, L"Invalid -var-list-children range");
+			return;
+		}
+		if (all) {
+			from = 0;
+			to = UINT64_MAX;
+		}
+	}
+	ULONG count = 0;
+	IEnumDebugPropertyInfo2 * children = NULL;
+	if (var->getProperty() && SUCCEEDED(var->getProperty()->EnumChildren(VAR_INFO_FIELDS | DEBUGPROP_INFO_PROP, 10,
+			noChildFilter, DBG_ATTRIB_ALL, NULL, EVAL_TIMEOUT_MS, &children)) && children)
+		children->GetCount(&count);
+	// children listed again replace the old ones
+	_varList.removeChildren(name);
+	WstringBuffer list;
+	uint64_t index = from < count ? from : count;
+	bool failed = children && index > 0 && FAILED(children->Skip((ULONG)index));
+	uint64_t listed = 0;
+	for (; children && !failed && index < count && index < to; index++) {
+		DEBUG_PROPERTY_INFO info;
+		memset(&info, 0, sizeof(info));
+		ULONG fetched = 0;
+		if (FAILED(children->Next(1, &info, &fetched)) || fetched != 1) {
+			failed = true;
+			break;
+		}
+		VariableObjectRef child = new VariableObject();
+		std::wstring childName = fromBSTR(info.bstrName);
+		child->exp = childExp(childName);
+		child->name = name + L"." + childNamePart(child->exp);
+		child->frame = var->frame;
+		child->expr = child->exp;
+		IDebugProperty2 * prop = info.pProperty;
+		info.pProperty = NULL; // taken by the child
+		// a value that can't be read (an error message) counts as out of scope, as after -var-update
+		child->inScope = setVariableInfo(child.Get(), info, prop);
+		child->setProperty(prop);
+		freePropertyInfo(info);
+		// a child without a full name from the evaluator: its path is made from the parent's
+		if (child->pathExpr.empty())
+			child->pathExpr = child->exp != childName
+				? L"(" + var->pathExpr + L")[" + child->exp + L"]"
+				: L"(" + var->pathExpr + L")." + child->exp;
+		_varList.remove(child->name);
+		_varList.push_back(child);
+		if (listed++)
+			list.append(L",");
+		list.append(L"child={");
+		list.appendStringParam(L"name", child->name);
+		list.appendStringParam(L"exp", child->exp);
+		list.appendStringParam(L"numchild", toWstring(child->numChild));
+		if (cmd.printLevel == PRINT_ALL_VALUES || (cmd.printLevel == PRINT_SIMPLE_VALUES && child->numChild == 0))
+			list.appendStringParam(L"value", child->value);
+		list.appendStringParam(L"type", child->type);
+		list.append(L"}");
+	}
+	if (children)
+		children->Release();
+	// numchild: the number of children listed, as in GDB; has_more: the range ended before the last child
+	buf.append(L"^done");
+	buf.appendStringParam(L"numchild", toWstring(listed));
+	buf.append(L",children=[");
+	buf.append(list.c_str(), list.length());
+	buf.append(L"]");
+	buf.appendStringParam(L"has_more", !failed && index < count ? L"1" : L"0");
+	writeStdout(buf.wstr());
+}
+
+// called to handle -var-info-path-expression and -var-evaluate-expression commands
+void Debugger::handleVarInfoCommand(MICommand & cmd) {
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	std::wstring name = cmd.unnamedValue(0);
+	VariableObjectRef var = _varList.find(name);
+	if (!var.Get()) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"No variable ") + quoteString(name));
+		return;
+	}
+	buf.append(L"^done");
+	if (cmd.commandName == L"-var-info-path-expression")
+		buf.appendStringParam(L"path_expr", var->pathExpr);
+	else
+		buf.appendStringParam(L"value", var->value);
 	writeStdout(buf.wstr());
 }
 
@@ -1147,17 +1415,20 @@ IDebugStackFrame2 * Debugger::getStackFrame(DWORD threadId, unsigned frameIndex)
 }
 
 // returns stack frame if found
-IDebugStackFrame2 * Debugger::getStackFrame(IDebugThread2 * pThread, unsigned frameIndex) {
+IDebugStackFrame2 * Debugger::getStackFrame(IDebugThread2 * pThread, unsigned frameIndex, ULONG * frameCount) {
 	if (!_paused || _stopped || !pThread) {
 		return NULL;
 	}
 	IEnumDebugFrameInfo2* pFrames = NULL;
-	if (FAILED(pThread->EnumFrameInfo(FIF_FUNCNAME | FIF_RETURNTYPE | FIF_ARGS | FIF_DEBUG_MODULEP | FIF_DEBUGINFO | FIF_MODULE | FIF_FRAME, 10, &pFrames))) {
+	// only the frame objects are needed: formatting names and arguments takes time
+	if (FAILED(pThread->EnumFrameInfo(FIF_FRAME, 10, &pFrames))) {
 		CRLog::error("cannot get thread frame enum");
 		return false;
 	}
 	ULONG count = 0;
 	pFrames->GetCount(&count);
+	if (frameCount)
+		*frameCount = count;
 	for (ULONG i = 0; i < count; i++) {
 		FRAMEINFO frame;
 		memset(&frame, 0, sizeof(FRAMEINFO));

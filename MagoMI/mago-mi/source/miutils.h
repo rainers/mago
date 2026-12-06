@@ -471,18 +471,28 @@ struct StackFrameInfo {
 typedef std::vector<StackFrameInfo> StackFrameInfoVector;
 
 
+struct IDebugProperty2;
+
 class VariableObject : public RefCountedBase {
 private:
+	IDebugProperty2 * prop; // the evaluated value; owned
 public:
 	std::wstring name;
 	std::wstring frame;
 	std::wstring expr;
+	std::wstring exp; // the name of a child among its parent's children
+	std::wstring pathExpr; // an expression for the value (the evaluator's full name)
 	std::wstring type;
 	std::wstring value;
+	int numChild;
 	bool inScope;
-	void dumpVariableInfo(WstringBuffer & buf, bool forUpdate);
-	VariableObject() : inScope(true) {}
-	virtual ~VariableObject() {}
+	void dumpVariableInfo(WstringBuffer & buf, bool forUpdate, bool includeValue = true);
+	/// the evaluated value (NULL if not evaluated)
+	IDebugProperty2 * getProperty() { return prop; }
+	/// takes over a reference to the evaluated value
+	void setProperty(IDebugProperty2 * p);
+	VariableObject() : prop(NULL), numChild(0), inScope(true) {}
+	virtual ~VariableObject();
 };
 
 typedef RefPtr<VariableObject> VariableObjectRef;
@@ -492,4 +502,8 @@ public:
 	~VariableObjectList() {}
 	VariableObjectRef find(std::wstring frameAddress, std::wstring expr, int * pvarIndex = NULL);
 	VariableObjectRef find(std::wstring name, int * pvarIndex = NULL);
+	/// removes the variable object `name` and its children (names starting with `name` + "."); returns true if found
+	bool remove(std::wstring name);
+	/// removes the children of the variable object `name`
+	void removeChildren(std::wstring name);
 };
