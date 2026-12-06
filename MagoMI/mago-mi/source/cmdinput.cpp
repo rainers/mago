@@ -271,7 +271,8 @@ bool CmdInput::poll() {
 					}
 					else {
 						//CRLog::trace("no data in stdin, sleeping");
-						Sleep(100);
+						// short: the next command often follows the reply to the previous one at once
+						Sleep(10);
 						break;
 					}//if (res == WAIT_TIMEOUT) {
 					//	CRLog::trace("stdin polling timeout");
