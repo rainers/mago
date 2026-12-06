@@ -333,6 +333,15 @@ void Debugger::onInputLine(std::wstring &s) {
 	case CMD_DATA_EVALUATE_EXPRESSION:
 		handleDataEvaluateExpressionCommand(cmd);
 		break;
+	case CMD_DATA_DISASSEMBLE:
+		handleDataDisassembleCommand(cmd);
+		break;
+	case CMD_DATA_READ_MEMORY_BYTES:
+		handleDataReadMemoryBytesCommand(cmd);
+		break;
+	case CMD_DATA_WRITE_MEMORY_BYTES:
+		handleDataWriteMemoryBytesCommand(cmd);
+		break;
 	case CMD_GDB_SET:
 		CRLog::warn("command -gdb-set is not implemented");
 		writeResultMessage(cmd.requestId, L"done");
@@ -2244,3 +2253,506 @@ DWORD getThreadId(IDebugThread2 * pThread) {
 	return res;
 }
 
+// -data-disassemble, -data-read-memory-bytes, -data-write-memory-bytes
+
+// the arguments of a -data command: options (those in withValue take the next argument as their value) and
+// positional values, all unquoted; --thread, --frame and --thread-group are skipped (MICommand reads them), and
+// everything after "--" is a value
+struct DataCommandArgs {
+	std::vector<std::pair<std::wstring, std::wstring> > options;
+	wstring_vector values;
+	bool has(const wchar_t * name) const {
+		for (size_t i = 0; i < options.size(); i++)
+			if (options[i].first == name)
+				return true;
+		return false;
+	}
+	std::wstring get(const wchar_t * name) const {
+		for (size_t i = 0; i < options.size(); i++)
+			if (options[i].first == name)
+				return options[i].second;
+		return std::wstring();
+	}
+};
+
+static bool isOneOf(const std::wstring & s, const wchar_t * const * list) {
+	for (size_t i = 0; list && list[i]; i++)
+		if (s == list[i])
+			return true;
+	return false;
+}
+
+static DataCommandArgs parseDataCommandArgs(MICommand & cmd, const wchar_t * const * withValue) {
+	static const wchar_t * const skipped[] = { L"--thread", L"--frame", L"--thread-group", NULL };
+	DataCommandArgs res;
+	bool onlyValues = false;
+	for (size_t i = 0; i < cmd.params.size(); i++) {
+		std::wstring p = cmd.params[i];
+		if (onlyValues || p.length() < 2 || p[0] != '-' || iswdigit(p[1])) {
+			res.values.push_back(unquoteMIString(p));
+		} else if (p == L"--") {
+			onlyValues = true;
+		} else if (isOneOf(p, skipped)) {
+			i++;
+		} else if (isOneOf(p, withValue) && i + 1 < cmd.params.size()) {
+			res.options.push_back(std::make_pair(p, unquoteMIString(cmd.params[i + 1])));
+			i++;
+		} else {
+			res.options.push_back(std::make_pair(p, std::wstring()));
+		}
+	}
+	return res;
+}
+
+// parses digits of a base (10 or 16) as a whole string; false for other characters and on overflow
+static bool parseDigits(const std::wstring & s, unsigned base, uint64_t & value) {
+	if (s.empty())
+		return false;
+	value = 0;
+	for (size_t i = 0; i < s.length(); i++) {
+		wchar_t ch = s[i];
+		unsigned digit;
+		if (ch >= '0' && ch <= '9')
+			digit = ch - '0';
+		else if (base == 16 && ch >= 'a' && ch <= 'f')
+			digit = ch - 'a' + 10;
+		else if (base == 16 && ch >= 'A' && ch <= 'F')
+			digit = ch - 'A' + 10;
+		else
+			return false;
+		if (value > (UINT64_MAX - digit) / base)
+			return false;
+		value = value * base + digit;
+	}
+	return true;
+}
+
+// parses a whole string as a number: 0x... hexadecimal, else decimal
+static bool parseAddressNumber(const std::wstring & s, uint64_t & value) {
+	if (s.length() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+		return parseDigits(s.substr(2), 16, value);
+	return parseDigits(s, 10, value);
+}
+
+static std::wstring hexAddress(uint64_t addr) {
+	wchar_t buf[32];
+	swprintf_s(buf, L"0x%016llx", (unsigned long long)addr);
+	return std::wstring(buf);
+}
+
+// the code context and instruction address of a frame (the caller releases the context)
+static IDebugCodeContext2 * getFrameCode(IDebugStackFrame2 * frame, uint64_t & pc) {
+	IDebugCodeContext2 * code = NULL;
+	if (FAILED(frame->GetCodeContext(&code)) || !code)
+		return NULL;
+	CONTEXT_INFO info;
+	memset(&info, 0, sizeof(info));
+	std::wstring addr;
+	if (SUCCEEDED(code->GetInfo(CIF_ADDRESS, &info)))
+		addr = fromBSTR(info.bstrAddress);
+	// hexadecimal, with or without 0x
+	if (addr.length() > 2 && addr[0] == '0' && (addr[1] == 'x' || addr[1] == 'X'))
+		addr = addr.substr(2);
+	if (!parseDigits(addr, 16, pc)) {
+		code->Release();
+		return NULL;
+	}
+	return code;
+}
+
+// the address an MI address expression gives in a frame: a number (0x... or decimal), or a D expression such as
+// &x, p or $pc + 16 ($pc is the frame's instruction address)
+static bool evaluateAddress(IDebugStackFrame2 * frame, std::wstring expr, uint64_t pc, uint64_t & addr, std::wstring & error) {
+	for (size_t pos = expr.find(L"$pc"); pos != std::wstring::npos; pos = expr.find(L"$pc", pos))
+		expr.replace(pos, 3, hexAddress(pc));
+	if (parseAddressNumber(expr, addr))
+		return true;
+	IDebugProperty2 * prop = evaluateInFrame(frame, expr, EVAL_NOSIDEEFFECTS | EVAL_NOFUNCEVAL, error);
+	if (!prop)
+		return false;
+	DEBUG_PROPERTY_INFO info;
+	memset(&info, 0, sizeof(info));
+	HRESULT hr = prop->GetPropertyInfo(DEBUGPROP_INFO_VALUE | DEBUGPROP_INFO_ATTRIB, 16, EVAL_TIMEOUT_MS, NULL, 0, &info);
+	prop->Release();
+	std::wstring value = fromBSTR(info.bstrValue);
+	if (FAILED(hr) || (info.dwAttrib & DBG_ATTRIB_VALUE_ERROR)) {
+		error = value.empty() ? std::wstring(L"Cannot evaluate ") + expr : value;
+		return false;
+	}
+	// a pointer or an integer, maybe followed by more text (a pointer's target)
+	size_t len = 0;
+	while (len < value.length() && value[len] != ' ')
+		len++;
+	if (!parseAddressNumber(value.substr(0, len), addr)) {
+		error = std::wstring(L"Not an address: ") + expr + L" = " + value;
+		return false;
+	}
+	return true;
+}
+
+// a memory context at addr, made from the frame's code context (the caller releases it)
+static IDebugMemoryContext2 * memoryContextAt(IDebugCodeContext2 * code, uint64_t pc, uint64_t addr) {
+	IDebugMemoryContext2 * res = NULL;
+	HRESULT hr = addr >= pc ? code->Add(addr - pc, &res) : code->Subtract(pc - addr, &res);
+	return SUCCEEDED(hr) ? res : NULL;
+}
+
+IDebugStackFrame2 * Debugger::getDataCommandFrame(MICommand & cmd) {
+	if (!_paused || _stopped) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"Cannot access memory of a running or terminated process"));
+		return NULL;
+	}
+	IDebugStackFrame2 * frame = getStackFrame(cmd.threadId, cmd.frameId);
+	if (!frame)
+		writeErrorMessage(cmd.requestId, std::wstring(L"cannot find specified thread or stack frame"));
+	return frame;
+}
+
+static void freeDisassemblyData(DisassemblyData & d) {
+	SysFreeString(d.bstrAddress);
+	SysFreeString(d.bstrAddressOffset);
+	SysFreeString(d.bstrCodeBytes);
+	SysFreeString(d.bstrOpcode);
+	SysFreeString(d.bstrOperands);
+	SysFreeString(d.bstrSymbol);
+	SysFreeString(d.bstrDocumentUrl);
+	memset(&d, 0, sizeof(d));
+}
+
+// the function of an address and the offset from its start
+static void getFunctionAndOffset(IDebugDisassemblyStream2 * stream, uint64_t addr, std::wstring & func, uint64_t & offset) {
+	func.clear();
+	offset = 0;
+	IDebugCodeContext2 * code = NULL;
+	if (FAILED(stream->GetCodeContext(addr, &code)) || !code)
+		return;
+	CONTEXT_INFO info;
+	memset(&info, 0, sizeof(info));
+	if (SUCCEEDED(code->GetInfo(CIF_FUNCTION | CIF_ADDRESSOFFSET, &info))) {
+		func = fromBSTR(info.bstrFunction);
+		std::wstring off = fromBSTR(info.bstrAddressOffset); // "+0x1f", or none at the start
+		if (off.length() > 1 && off[0] == '+')
+			parseAddressNumber(off.substr(1), offset);
+	}
+	code->Release();
+}
+
+// the source line of an address, from the document context of its code context (0 if it has none)
+static uint64_t getSourceLine(IDebugDisassemblyStream2 * stream, uint64_t addr, std::wstring & file) {
+	uint64_t line = 0;
+	IDebugCodeContext2 * code = NULL;
+	if (FAILED(stream->GetCodeContext(addr, &code)) || !code)
+		return 0;
+	IDebugDocumentContext2 * doc = NULL;
+	if (SUCCEEDED(code->GetDocumentContext(&doc)) && doc) {
+		TEXT_POSITION begin = { 0 }, end = { 0 };
+		BSTR name = NULL;
+		if (SUCCEEDED(doc->GetStatementRange(&begin, &end)) && SUCCEEDED(doc->GetName(GN_FILENAME, &name))) {
+			file = fromBSTR(name);
+			line = (uint64_t)end.dwLine + 1;
+		}
+		SysFreeString(name);
+		doc->Release();
+	}
+	code->Release();
+	return line;
+}
+
+// at most this many instructions per -data-disassemble
+static const size_t MAX_DISASSEMBLY_INSTRUCTIONS = 10000;
+
+// -data-disassemble [-s START -e END | -a ADDR] [--opcodes none|bytes|display] [--source] [--] [MODE]
+// modes as in GDB: 0 instructions, 2 with opcodes, 4 (and the deprecated 1) with source lines, 5 (and 3) with both;
+// source lines group the instructions in address order
+void Debugger::handleDataDisassembleCommand(MICommand & cmd) {
+	static const wchar_t * const withValue[] = { L"-s", L"-e", L"-a", L"-f", L"-l", L"-n", L"--opcodes", NULL };
+	DataCommandArgs args = parseDataCommandArgs(cmd, withValue);
+	if (args.values.size() > 1) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"-data-disassemble: Too many arguments (expressions with spaces must be quoted)"));
+		return;
+	}
+	uint64_t mode = 0;
+	if (!args.values.empty() && !parseDigits(args.values[0], 10, mode))
+		mode = 6;
+	if (mode > 5) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"-data-disassemble: Mode argument must be in the range 0-5."));
+		return;
+	}
+	bool withSource = mode == 1 || mode == 3 || mode == 4 || mode == 5 || args.has(L"--source");
+	std::wstring opcodesOption = args.get(L"--opcodes");
+	bool withOpcodes = mode == 2 || mode == 3 || mode == 5 || opcodesOption == L"bytes" || opcodesOption == L"display";
+	bool byFunction = args.has(L"-a");
+	if (args.has(L"-f") || args.has(L"-l") || !(byFunction || (args.has(L"-s") && args.has(L"-e")))) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"-data-disassemble: Usage: [-s START -e END | -a ADDR] [--] [MODE] (-f/-l are not supported)"));
+		return;
+	}
+	IDebugStackFrame2 * frame = getDataCommandFrame(cmd);
+	if (!frame)
+		return;
+	uint64_t pc = 0;
+	IDebugCodeContext2 * code = getFrameCode(frame, pc);
+	std::wstring error;
+	uint64_t start = 0, end = 0;
+	bool ok = code != NULL;
+	if (ok && byFunction)
+		ok = evaluateAddress(frame, args.get(L"-a"), pc, start, error);
+	else if (ok)
+		ok = evaluateAddress(frame, args.get(L"-s"), pc, start, error) && evaluateAddress(frame, args.get(L"-e"), pc, end, error);
+	frame->Release();
+	IDebugMemoryContext2 * mem = ok ? memoryContextAt(code, pc, start) : NULL;
+	IDebugCodeContext2 * startCode = NULL;
+	if (mem) {
+		mem->QueryInterface(IID_IDebugCodeContext2, (void**)&startCode);
+		mem->Release();
+	}
+	if (code)
+		code->Release();
+	IDebugDisassemblyStream2 * stream = NULL;
+	if (!startCode || FAILED(_pProgram->GetDisassemblyStream(DSS_ALL, startCode, &stream)) || !stream) {
+		if (startCode)
+			startCode->Release();
+		writeErrorMessage(cmd.requestId, error.empty() ? std::wstring(L"Cannot disassemble at this address") : error);
+		return;
+	}
+	std::wstring function;
+	uint64_t functionStart = 0;
+	if (byFunction) {
+		// the whole function: from its start while the instructions are in it
+		uint64_t offset = 0;
+		getFunctionAndOffset(stream, start, function, offset);
+		if (function.empty()) {
+			startCode->Release();
+			stream->Release();
+			writeErrorMessage(cmd.requestId, std::wstring(L"No function contains the specified address"));
+			return;
+		}
+		start -= offset;
+		functionStart = start;
+		startCode->Release();
+		startCode = NULL;
+		if (FAILED(stream->GetCodeContext(start, &startCode)) || !startCode) {
+			stream->Release();
+			writeErrorMessage(cmd.requestId, std::wstring(L"Cannot disassemble at this address"));
+			return;
+		}
+	}
+	HRESULT hr = stream->Seek(SEEK_START_CODECONTEXT, startCode, 0, 0);
+	startCode->Release();
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	buf.append(L"^done,asm_insns=[");
+	DISASSEMBLY_STREAM_FIELDS fields = DSF_CODELOCATIONID | DSF_OPCODE | DSF_POSITION | DSF_DOCUMENTURL | DSF_FLAGS | (withOpcodes ? DSF_CODEBYTES : 0);
+	const DWORD CHUNK = 64;
+	DisassemblyData data[CHUNK];
+	memset(data, 0, sizeof(data));
+	size_t count = 0;
+	bool done = FAILED(hr);
+	bool groupOpen = false;
+	bool firstInGroup = true;
+	bool tooLong = false;
+	uint64_t groupLine = 0;
+	std::wstring file;
+	while (!done && count < MAX_DISASSEMBLY_INSTRUCTIONS) {
+		DWORD read = 0;
+		// the stream decodes the blocks around its anchor: anchor it where the last read ended
+		if (count > 0 && FAILED(stream->Seek(SEEK_START_CURRENT, NULL, 0, 0)))
+			break;
+		if (FAILED(stream->Read(CHUNK, fields, &read, data)) || read == 0)
+			break;
+		for (DWORD i = 0; i < read; i++) {
+			uint64_t addr = data[i].uCodeLocationId;
+			std::wstring func;
+			uint64_t offset = 0;
+			if (!done)
+				getFunctionAndOffset(stream, addr, func, offset);
+			// the end of the range; the end of the function: another start, or another name (the padding after it
+			// has the name of a public symbol)
+			if (!done && ((!byFunction && addr >= end) || (byFunction && (func != function || addr - offset != functionStart))))
+				done = true;
+			if (!done && count >= MAX_DISASSEMBLY_INSTRUCTIONS) {
+				tooLong = true;
+				done = true;
+			}
+			if (done) {
+				freeDisassemblyData(data[i]);
+				continue;
+			}
+			if (data[i].dwFields & DSF_DOCUMENTURL)
+				file = fromBSTR(data[i].bstrDocumentUrl);
+			bool hasSource = (data[i].dwFields & DSF_FLAGS) && (data[i].dwFlags & DF_HASSOURCE);
+			// a new group: a new source line (the stream gives the position at the first instruction of a line), the
+			// first instruction (maybe in the middle of a line), instructions without source after a line
+			if (withSource && ((data[i].dwFields & DSF_POSITION) || !groupOpen || (!hasSource && groupLine != 0))) {
+				if (groupOpen)
+					buf.append(L"]},");
+				buf.append(L"src_and_asm_line={");
+				uint64_t line = 0;
+				if (data[i].dwFields & DSF_POSITION)
+					line = data[i].posEnd.dwLine + 1;
+				else if (hasSource)
+					line = getSourceLine(stream, addr, file);
+				groupLine = line;
+				buf.appendStringParam(L"line", toWstring(line));
+				buf.appendStringParam(L"file", line ? file : std::wstring());
+				buf.appendStringParam(L"fullname", line ? file : std::wstring());
+				buf.append(L",line_asm_insn=[");
+				groupOpen = true;
+				firstInGroup = true;
+			}
+			if (withSource ? !firstInGroup : count > 0)
+				buf.append(L",");
+			firstInGroup = false;
+			buf.append(L"{");
+			buf.appendStringParam(L"address", hexAddress(addr));
+			buf.appendStringParamIfNonEmpty(L"func-name", func);
+			if (!func.empty())
+				buf.appendStringParam(L"offset", toWstring(offset));
+			if (withOpcodes) {
+				std::wstring bytes = fromBSTR(data[i].bstrCodeBytes);
+				for (size_t k = 0; k < bytes.length(); k++)
+					bytes[k] = towlower(bytes[k]);
+				buf.appendStringParam(L"opcodes", bytes);
+			}
+			buf.appendStringParam(L"inst", fromBSTR(data[i].bstrOpcode));
+			buf.append(L"}");
+			count++;
+			freeDisassemblyData(data[i]);
+		}
+	}
+	stream->Release();
+	if (tooLong) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"-data-disassemble: More than ") + toWstring(MAX_DISASSEMBLY_INSTRUCTIONS) + L" instructions: ask for a smaller range");
+		return;
+	}
+	if (groupOpen)
+		buf.append(L"]}");
+	buf.append(L"]");
+	writeStdout(buf.wstr());
+}
+
+// -data-read-memory-bytes [-o OFFSET] ADDRESS COUNT: the readable blocks of the range
+void Debugger::handleDataReadMemoryBytesCommand(MICommand & cmd) {
+	static const wchar_t * const withValue[] = { L"-o", NULL };
+	DataCommandArgs args = parseDataCommandArgs(cmd, withValue);
+	uint64_t count = 0;
+	int64_t offset = 0;
+	if (args.values.size() != 2 || !parseAddressNumber(args.values[1], count) || count == 0 || count > 0x1000000) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"Usage: -data-read-memory-bytes [-o OFFSET] ADDRESS COUNT (COUNT up to 16 MB)"));
+		return;
+	}
+	if (args.has(L"-o"))
+		offset = _wtoi64(args.get(L"-o").c_str());
+	IDebugStackFrame2 * frame = getDataCommandFrame(cmd);
+	if (!frame)
+		return;
+	uint64_t pc = 0, addr = 0;
+	std::wstring error;
+	IDebugCodeContext2 * code = getFrameCode(frame, pc);
+	bool ok = code && evaluateAddress(frame, args.values[0], pc, addr, error);
+	frame->Release();
+	IDebugMemoryBytes2 * bytes = NULL;
+	if (ok && (FAILED(_pProgram->GetMemoryBytes(&bytes)) || !bytes))
+		ok = false;
+	if (!ok) {
+		if (code)
+			code->Release();
+		writeErrorMessage(cmd.requestId, error.empty() ? std::wstring(L"Cannot access memory") : error);
+		return;
+	}
+	addr += (uint64_t)offset;
+	std::vector<BYTE> mem((size_t)count);
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	buf.append(L"^done,memory=[");
+	bool any = false;
+	// a read returns the readable bytes at its start and the unreadable ones after them
+	uint64_t pos = 0;
+	while (pos < count) {
+		IDebugMemoryContext2 * mc = memoryContextAt(code, pc, addr + pos);
+		DWORD read = 0, unreadable = 0;
+		HRESULT hr = mc ? bytes->ReadAt(mc, (DWORD)(count - pos), &mem[(size_t)pos], &read, &unreadable) : E_FAIL;
+		if (mc)
+			mc->Release();
+		if (FAILED(hr) || (read == 0 && unreadable == 0))
+			break;
+		if (read > 0) {
+			static const wchar_t digits[] = L"0123456789abcdef";
+			std::wstring contents;
+			contents.reserve(read * 2);
+			for (DWORD i = 0; i < read; i++) {
+				contents += digits[mem[(size_t)pos + i] >> 4];
+				contents += digits[mem[(size_t)pos + i] & 15];
+			}
+			if (any)
+				buf.append(L",");
+			buf.append(L"{");
+			buf.appendStringParam(L"begin", hexAddress(addr + pos));
+			buf.appendStringParam(L"offset", hexAddress(pos));
+			buf.appendStringParam(L"end", hexAddress(addr + pos + read));
+			buf.appendStringParam(L"contents", contents);
+			buf.append(L"}");
+			any = true;
+		}
+		pos += read + unreadable;
+	}
+	bytes->Release();
+	code->Release();
+	if (!any) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"Unable to read memory."));
+		return;
+	}
+	buf.append(L"]");
+	writeStdout(buf.wstr());
+}
+
+// -data-write-memory-bytes ADDRESS CONTENTS [COUNT]: CONTENTS are hex bytes, repeated to fill COUNT bytes
+void Debugger::handleDataWriteMemoryBytesCommand(MICommand & cmd) {
+	static const wchar_t * const withValue[] = { NULL };
+	DataCommandArgs args = parseDataCommandArgs(cmd, withValue);
+	std::vector<BYTE> data;
+	bool valid = args.values.size() == 2 || args.values.size() == 3;
+	std::wstring hex = valid ? args.values[1] : std::wstring();
+	if (hex.empty() || hex.length() % 2 != 0)
+		valid = false;
+	for (size_t i = 0; valid && i < hex.length(); i += 2) {
+		uint64_t b = 0;
+		if (!iswxdigit(hex[i]) || !iswxdigit(hex[i + 1]) || !parseAddressNumber(L"0x" + hex.substr(i, 2), b))
+			valid = false;
+		data.push_back((BYTE)b);
+	}
+	uint64_t count = data.size();
+	if (valid && args.values.size() == 3 && (!parseAddressNumber(args.values[2], count) || count > 0x1000000))
+		valid = false;
+	if (!valid) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"Usage: -data-write-memory-bytes ADDRESS HEX-CONTENTS [COUNT]"));
+		return;
+	}
+	// COUNT bytes: the contents repeated, the last copy cut
+	std::vector<BYTE> mem((size_t)count);
+	for (size_t i = 0; i < mem.size(); i++)
+		mem[i] = data[i % data.size()];
+	IDebugStackFrame2 * frame = getDataCommandFrame(cmd);
+	if (!frame)
+		return;
+	uint64_t pc = 0, addr = 0;
+	std::wstring error;
+	IDebugCodeContext2 * code = getFrameCode(frame, pc);
+	bool ok = code && evaluateAddress(frame, args.values[0], pc, addr, error);
+	frame->Release();
+	IDebugMemoryBytes2 * bytes = NULL;
+	IDebugMemoryContext2 * mc = ok ? memoryContextAt(code, pc, addr) : NULL;
+	if (mc && (FAILED(_pProgram->GetMemoryBytes(&bytes)) || !bytes))
+		ok = false;
+	ok = ok && mc && (mem.empty() || SUCCEEDED(bytes->WriteAt(mc, (DWORD)mem.size(), &mem[0])));
+	if (bytes)
+		bytes->Release();
+	if (mc)
+		mc->Release();
+	if (code)
+		code->Release();
+	if (!ok) {
+		writeErrorMessage(cmd.requestId, error.empty() ? std::wstring(L"Cannot access memory at address ") + args.values[0] : error);
+		return;
+	}
+	writeResultMessage(cmd.requestId, L"done");
+}
