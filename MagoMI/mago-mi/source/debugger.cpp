@@ -163,7 +163,7 @@ void Debugger::onInputLine(std::wstring &s) {
 		run(cmd.requestId);
 		break;
 	case CMD_EXEC_CONTINUE:
-		resume(cmd.requestId);
+		resume(cmd.requestId, cmd.threadId, true);
 		break;
 	case CMD_EXEC_INTERRUPT:
 		causeBreak(cmd.requestId);
@@ -960,21 +960,21 @@ bool Debugger::run(uint64_t requestId) {
 	//	_stopped = true;
 	//	return false;
 	//}
+	if (!_loaded || !_pProgram) {
+		writeErrorMessage(requestId, std::wstring(L"Process is not loaded"));
+		return false;
+	}
 	_started = true;
-	resume(requestId);
-
-
 	writeStdout(L"=thread-group-started,id=\"i1\",pid=\"123\""); // TODO: proper PID
 	writeStdout(L"=thread-created,id=\"%d\",group-id=\"i1\"", getThreadId(NULL));
-
-	writeResultMessage(requestId, L"running", NULL, '^');
-	writeResultMessage(UNSPECIFIED_REQUEST_ID, L"running,thread-id=\"all\"", NULL, '*');
+	if (!resume(requestId, 0, true))
+		return false;
 	writeStdout(L"(gdb) "); // TODO: proper PID
 	return true;
 }
 
 // resume paused execution (continue)
-bool Debugger::resume(uint64_t requestId, DWORD threadId) {
+bool Debugger::resume(uint64_t requestId, DWORD threadId, bool reportRunning) {
 	CRLog::trace("Debugger::resume()");
 	if (!_loaded) {
 		writeErrorMessage(requestId, std::wstring(L"Process is not loaded"));
@@ -998,14 +998,46 @@ bool Debugger::resume(uint64_t requestId, DWORD threadId) {
 	}
 	IDebugThread2 * pThread = findThreadById(threadId);
 	CRLog::trace("Debugger::resume() : calling pProgram->Continue");
+	setRunning(requestId, reportRunning);
 	if (FAILED(_pProgram->Continue(pThread))) {
-		writeErrorMessage(requestId, std::wstring(L"Failed to continue process"));
+		runFailed(requestId, pThread, L"Failed to continue process");
 		return false;
 	}
-	//writeResultMessage(requestId, L"running", NULL);
+	return true;
+}
+
+// marks the program running, and with report tells the client, before the engine runs it: the stop event comes on
+// the engine's thread and may arrive before Continue or Step returns; it must be neither overwritten nor reported
+// before ^running
+void Debugger::setRunning(uint64_t requestId, bool report) {
 	_paused = false;
 	_cmdinput.enable(false);
-	return true;
+	if (report && params.miMode) {
+		writeResultMessage(requestId, L"running", NULL, '^');
+		writeResultMessage(UNSPECIFIED_REQUEST_ID, L"running,thread-id=\"all\"", NULL, '*');
+	}
+}
+
+// the engine didn't run the program after setRunning(): back at the stop
+void Debugger::runFailed(uint64_t requestId, IDebugThread2 * pThread, const wchar_t * error) {
+	if (!params.miMode) {
+		_paused = true;
+		_cmdinput.enable(true);
+		writeErrorMessage(requestId, std::wstring(error));
+		return;
+	}
+	// the client was told the program runs (^running from this command, or *running from -exec-run before the
+	// continue after the entry point): the error as a log line, then a stop
+	writeStringMessage('&', std::wstring(error) + L"\n");
+	if (!pThread)
+		pThread = _pThread;
+	if (pThread) {
+		paused(pThread, PAUSED_AFTER_FAILED_RUN);
+		return;
+	}
+	_paused = true;
+	writeStdout(L"*stopped,reason=\"end-stepping-range\",stopped-threads=\"all\"");
+	_cmdinput.enable(true);
 }
 
 /// stop program execution
@@ -1106,6 +1138,9 @@ void Debugger::paused(IDebugThread2 * pThread, PauseReason reason, uint64_t requ
 	case PAUSED_BY_EXCEPTION:
 	case PAUSED_BY_BREAK:
 		reasonName = L"signal-received";
+		break;
+	case PAUSED_AFTER_FAILED_RUN:
+		reasonName = L"end-stepping-range"; // clients take it for a pause at the current line
 		break;
 	}
 	if (!reasonName.empty()) {
@@ -1336,15 +1371,10 @@ bool Debugger::stepInternal(STEPKIND stepKind, STEPUNIT stepUnit, IDebugThread2 
 		writeErrorMessage(requestId, std::wstring(L"Cannot step: thread is not specified"));
 		return false;
 	}
+	setRunning(requestId, true);
 	if (FAILED(_pProgram->Step(pThread, stepKind, stepUnit))) {
-		writeErrorMessage(requestId, std::wstring(L"Step failed"));
+		runFailed(requestId, pThread, L"Step failed");
 		return false;
-	}
-	_paused = false;
-
-	if (params.miMode) {
-		writeResultMessage(requestId, L"running", NULL, '^');
-		writeResultMessage(UNSPECIFIED_REQUEST_ID, L"running,thread-id=\"all\"", NULL, '*');
 	}
 	return true;
 }
@@ -1710,7 +1740,8 @@ HRESULT Debugger::OnDebugBreakpointError(IDebugEngine2 *pEngine,
 	UNUSED_EVENT_PARAMS;
 	DUMP_EVENT(OnDebugBreakpointError);
 	IDebugErrorBreakpoint2 * pErrorBp = NULL;
-	_cmdinput.enable(true);
+	if (_paused || !_started) // not while the program runs
+		_cmdinput.enable(true);
 	if (FAILED(pEvent->GetErrorBreakpoint(&pErrorBp))) {
 		CRLog::error("pEvent->GetErrorBreakpoint failed");
 		return E_FAIL;

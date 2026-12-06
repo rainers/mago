@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include "miutils.h"
 
 /// input callback interface
@@ -20,7 +21,8 @@ private:
 	CmdInputCallback * _callback;
 	bool _inConsole;
 	bool _closed;
-	bool _enabled;
+	// set by commands and by events, which come on the engine's thread
+	std::atomic<bool> _enabled;
 	StringBuffer _buf;
 	void lineCompleted();
 public:
