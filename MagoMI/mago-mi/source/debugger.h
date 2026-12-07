@@ -59,6 +59,16 @@ public:
 
 	// called to handle -data-evaluate-expression command
 	virtual void handleDataEvaluateExpressionCommand(MICommand & cmd);
+	// called to handle -var-list-children command
+	virtual void handleVarListChildrenCommand(MICommand & cmd);
+	// called to handle -var-info-path-expression and -var-evaluate-expression commands
+	virtual void handleVarInfoCommand(MICommand & cmd);
+	// called to handle -var-assign command
+	virtual void handleVarAssignCommand(MICommand & cmd);
+	// called to handle -var-set-format command
+	virtual void handleVarSetFormatCommand(MICommand & cmd);
+	// the stack frame of a variable object (the caller releases it), NULL if it isn't on the stack
+	IDebugStackFrame2 * getVariableFrame(VariableObject * var, MICommand & cmd);
 	// called to handle -stack-list-variables command
 	virtual void handleStackListVariablesCommand(MICommand & cmd, bool localsOnly, bool argsOnly);
 	// called to handle -stack-list-frames command
@@ -104,7 +114,7 @@ public:
 	// returns stack frame if found
 	virtual IDebugStackFrame2 * getStackFrame(DWORD threadId, unsigned frameIndex);
 	// returns stack frame if found
-	virtual IDebugStackFrame2 * getStackFrame(IDebugThread2 * pThread, unsigned frameIndex);
+	virtual IDebugStackFrame2 * getStackFrame(IDebugThread2 * pThread, unsigned frameIndex, ULONG * frameCount = NULL);
 	// retrieves list of local variables from debug frame
 	virtual bool getLocalVariables(IDebugStackFrame2 * frame, LocalVariableList &list, bool includeArgs);
 	// gets thread frame contexts, return count of frames read

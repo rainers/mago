@@ -425,11 +425,24 @@ void LocalVariableInfo::dumpMiVariable(WstringBuffer & buf, bool includeTypes, b
 	}
 }
 
-void VariableObject::dumpVariableInfo(WstringBuffer & buf, bool forUpdate) {
+void VariableObject::setProperty(IDebugProperty2 * p) {
+	if (prop)
+		prop->Release();
+	prop = p;
+}
+
+VariableObject::~VariableObject() {
+	if (prop)
+		prop->Release();
+}
+
+void VariableObject::dumpVariableInfo(WstringBuffer & buf, bool forUpdate, bool includeValue) {
 	buf.appendStringParam(L"name", name);
+	if (!forUpdate)
+		buf.appendStringParam(L"numchild", toWstring(numChild));
+	if (includeValue)
+		buf.appendStringParam(L"value", value);
 	buf.appendStringParam(L"type", type);
-	buf.appendStringParam(L"value", value);
-	buf.appendStringParam(L"numchild", L"0");
 	if (forUpdate) {
 		buf.appendStringParam(L"in_scope", inScope ? L"true" : L"false");
 		buf.appendStringParam(L"type_changed", L"false");
@@ -447,6 +460,27 @@ VariableObjectRef VariableObjectList::find(std::wstring name, int * pvarIndex) {
 	if (pvarIndex)
 		*pvarIndex = -1;
 	return VariableObjectRef();
+}
+
+bool VariableObjectList::remove(std::wstring name) {
+	bool found = false;
+	std::wstring prefix = name + L".";
+	for (size_t i = size(); i > 0; i--) {
+		std::wstring n = at(i - 1)->name;
+		if (n == name || n.compare(0, prefix.length(), prefix) == 0) {
+			found = found || n == name;
+			erase(begin() + (i - 1));
+		}
+	}
+	return found;
+}
+
+void VariableObjectList::removeChildren(std::wstring name) {
+	std::wstring prefix = name + L".";
+	for (size_t i = size(); i > 0; i--) {
+		if (at(i - 1)->name.compare(0, prefix.length(), prefix) == 0)
+			erase(begin() + (i - 1));
+	}
 }
 
 VariableObjectRef VariableObjectList::find(std::wstring frameAddress, std::wstring expr, int * pvarIndex) {
@@ -714,6 +748,19 @@ std::wstring unquoteString(std::wstring s) {
 		return s.substr(1, s.length() - 1);
 	}
 	return s;
+}
+
+std::wstring unquoteMIString(std::wstring s) {
+	if (s.length() < 2 || s[0] != '\"' || s[s.length() - 1] != '\"')
+		return s;
+	// splitSpaceSeparatedParams() has already replaced \\ with \: only \" is left
+	std::wstring res;
+	for (size_t i = 1; i + 1 < s.length(); i++) {
+		if (s[i] == '\\' && s[i + 1] == '\"' && i + 2 < s.length())
+			i++;
+		res += s[i];
+	}
+	return res;
 }
 
 bool fileExists(std::wstring fname) {

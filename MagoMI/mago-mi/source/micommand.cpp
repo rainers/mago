@@ -91,7 +91,15 @@ static MiCommandInfo MI_COMMANDS[] = {
 	MiCommandInfo(CMD_VAR_CREATE, "-var-create", NULL, "create variable"),
 	MiCommandInfo(CMD_VAR_UPDATE, "-var-update", NULL, "update variable"),
 	MiCommandInfo(CMD_VAR_DELETE, "-var-delete", NULL, "delete variable"),
-	MiCommandInfo(CMD_VAR_SET_FORMAT, "-var-set-format", NULL, ""),
+	MiCommandInfo(CMD_VAR_SET_FORMAT, "-var-set-format", NULL, "set display format of variable"),
+	MiCommandInfo(CMD_VAR_LIST_CHILDREN, "-var-list-children", NULL, "list children of variable"),
+	MiCommandInfo(CMD_VAR_INFO_PATH_EXPRESSION, "-var-info-path-expression", NULL, "expression of variable"),
+	MiCommandInfo(CMD_VAR_EVALUATE_EXPRESSION, "-var-evaluate-expression", NULL, "value of variable"),
+	MiCommandInfo(CMD_VAR_ASSIGN, "-var-assign", NULL, "assign value to variable"),
+	MiCommandInfo(CMD_VAR_SHOW_ATTRIBUTES, "-var-show-attributes", NULL, "show if variable is editable"),
+	MiCommandInfo(CMD_VAR_INFO_TYPE, "-var-info-type", NULL, "type of variable"),
+	MiCommandInfo(CMD_VAR_INFO_EXPRESSION, "-var-info-expression", NULL, "expression of variable among its parent's children"),
+	MiCommandInfo(CMD_VAR_INFO_NUM_CHILDREN, "-var-info-num-children", NULL, "number of children of variable"),
 	MiCommandInfo(CMD_LIST_FEATURES, "-list-features", NULL, "show list of supported features"),
 	MiCommandInfo(CMD_GDB_VERSION, "-gdb-version", NULL, "show version of debugger"),
 	MiCommandInfo(CMD_ENVIRONMENT_CD, "-environment-cd", NULL, "set current directory"),
@@ -356,6 +364,12 @@ void MICommand::handleKnownParams() {
 				printLevel = PRINT_SIMPLE_VALUES;
 		}
 		//CRLog::trace("print level: %d", printLevel);
+	}
+	// -var-list-children and -var-update: an optional print level as a number before the name
+	if ((commandId == CMD_VAR_LIST_CHILDREN || commandId == CMD_VAR_UPDATE) && !valuesParamFound && params.size() > 1
+			&& (params[0] == L"0" || params[0] == L"1" || params[0] == L"2")) {
+		printLevel = params[0] == L"1" ? PRINT_ALL_VALUES : params[0] == L"2" ? PRINT_SIMPLE_VALUES : PRINT_NO_VALUES;
+		params.erase(params.begin());
 	}
 }
 

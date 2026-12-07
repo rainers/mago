@@ -40,6 +40,14 @@ enum MiCommandId {
 	CMD_VAR_UPDATE, // -var-update
 	CMD_VAR_DELETE, // -var-delete
 	CMD_VAR_SET_FORMAT, // -var-set-format
+	CMD_VAR_LIST_CHILDREN, // -var-list-children
+	CMD_VAR_INFO_PATH_EXPRESSION, // -var-info-path-expression
+	CMD_VAR_EVALUATE_EXPRESSION, // -var-evaluate-expression
+	CMD_VAR_ASSIGN, // -var-assign
+	CMD_VAR_SHOW_ATTRIBUTES, // -var-show-attributes
+	CMD_VAR_INFO_TYPE, // -var-info-type
+	CMD_VAR_INFO_EXPRESSION, // -var-info-expression
+	CMD_VAR_INFO_NUM_CHILDREN, // -var-info-num-children
 	CMD_LIST_FEATURES, // -list-features
 	CMD_GDB_VERSION, // -gdb-version
 	CMD_ENVIRONMENT_CD, // -environment-cd
