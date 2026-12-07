@@ -7,6 +7,7 @@
 
 #include "Common.h"
 #include "Exec.h"
+#include "PseudoConsole.h"
 #include "Process.h"
 #include "Thread.h"
 #include "Module.h"
@@ -788,7 +789,10 @@ HRESULT Exec::Launch( LaunchInfo* launchInfo, IProcess*& process )
     HRESULT             hr = S_OK;
     wchar_t*            cmdLine = NULL;
     BOOL                bRet = FALSE;
-    STARTUPINFO         startupInfo = { sizeof startupInfo };
+    PseudoConsole::StartupInfoEx startupInfoEx = { 0 };
+    STARTUPINFO&        startupInfo = startupInfoEx.StartupInfo;
+    void*               attrList = NULL;
+    void*               pseudoConsole = NULL;
     PROCESS_INFORMATION procInfo = { 0 };
     BOOL                inheritHandles = FALSE;
     DWORD               flags = DEBUG_ONLY_THIS_PROCESS | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE;
@@ -798,6 +802,7 @@ HRESULT Exec::Launch( LaunchInfo* launchInfo, IProcess*& process )
     RefPtr<IMachine>    machine;
     RefPtr<Process>     proc;
 
+    startupInfo.cb = sizeof startupInfo;
     startupInfo.dwFlags = STARTF_USESHOWWINDOW;
     startupInfo.wShowWindow = SW_SHOW;
 
@@ -837,6 +842,32 @@ HRESULT Exec::Launch( LaunchInfo* launchInfo, IProcess*& process )
         goto Error;
     }
 
+    if ( launchInfo->PseudoConsole != NULL )
+    {
+        pseudoConsole = PseudoConsole::CreateFromSpec( launchInfo->PseudoConsole );
+        if ( pseudoConsole != NULL )
+            attrList = PseudoConsole::CreateAttributeList( pseudoConsole );
+        if ( attrList == NULL )
+        {
+            // a console window instead
+            PseudoConsole::Close( pseudoConsole );
+            pseudoConsole = NULL;
+            flags |= CREATE_NEW_CONSOLE;
+        }
+        else
+        {
+            startupInfoEx.AttributeList = attrList;
+            startupInfo.cb = sizeof startupInfoEx;
+            // null standard handles: the process uses the pseudo console, not the handles of the debugger
+            startupInfo.hStdInput = NULL;
+            startupInfo.hStdOutput = NULL;
+            startupInfo.hStdError = NULL;
+            startupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            inheritHandles = FALSE;
+            flags = (flags & ~CREATE_NEW_CONSOLE) | EXTENDED_STARTUPINFO_PRESENT;
+        }
+    }
+
     bRet = CreateProcess(
         NULL,
         cmdLine,
@@ -864,6 +895,10 @@ HRESULT Exec::Launch( LaunchInfo* launchInfo, IProcess*& process )
         goto Error;
     }
 
+    // the process closes the console when it ends
+    proc->SetPseudoConsole( pseudoConsole );
+    pseudoConsole = NULL;
+
     hProcPtr.Detach();
 
     mProcMap->insert( ProcessMap::value_type( procInfo.dwProcessId, proc ) );
@@ -890,6 +925,9 @@ Error:
 
     if ( cmdLine != NULL )
         free( cmdLine );
+
+    PseudoConsole::FreeAttributeList( attrList );
+    PseudoConsole::Close( pseudoConsole );
 
     return hr;
 }

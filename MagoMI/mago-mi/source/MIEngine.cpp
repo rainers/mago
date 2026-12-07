@@ -473,6 +473,11 @@ HRESULT MIEngine::Init(MIEventCallback * eventCallback) {
 	return S_OK;
 }
 
+// tty "pseudo-console:COLSxROWS;INPUT-PIPE;OUTPUT-PIPE": the program runs in a pseudo console (ConPTY) on two named
+// pipes the front end created; the console reads the keyboard input from the first and writes the screen (VT
+// sequences) to the second, like a pty on posix
+static const wchar_t PSEUDO_CONSOLE_PREFIX[] = L"pseudo-console:";
+
 HRESULT MIEngine::Launch(
 		const wchar_t * pszExe,
 		const wchar_t * pszArgs,
@@ -481,11 +486,18 @@ HRESULT MIEngine::Launch(
 	) {
 	HANDLE hPipe = NULL;
 	bool externalConsole = false;
+	std::wstring pseudoConsole;
 	if (pszTerminalNamedPipe && pszTerminalNamedPipe[0]) {
 		std::wstring consoleName = pszTerminalNamedPipe;
 		if (consoleName == L"external-console") {
 			CRLog::info("Will create external console");
 			externalConsole = true;
+		}
+		else if (consoleName.compare(0, wcslen(PSEUDO_CONSOLE_PREFIX), PSEUDO_CONSOLE_PREFIX) == 0) {
+			// the process that launches the program (mago-mi, or MagoRemote for x64 programs) creates the console;
+			// a console window if it can't
+			pseudoConsole = consoleName.substr(wcslen(PSEUDO_CONSOLE_PREFIX));
+			CRLog::info("Will create pseudo console %s", toUtf8z(pseudoConsole));
 		}
 		else {
 			CRLog::error("Terminal named pipe: %s", toUtf8z(pszTerminalNamedPipe));
@@ -516,6 +528,7 @@ HRESULT MIEngine::Launch(
 		}
 	}
 	LAUNCH_FLAGS;
+	engine->SetLaunchPseudoConsole(pseudoConsole.empty() ? NULL : pseudoConsole.c_str());
 	HRESULT hr = engine->LaunchSuspended(
 		NULL, //pszMachine,
 		debugPort, //IDebugPort2*          pPort,
@@ -531,6 +544,7 @@ HRESULT MIEngine::Launch(
 		this, //IDebugEventCallback2* pCallback,
 		&debugProcess //IDebugProcess2**      ppDebugProcess
 		);
+	engine->SetLaunchPseudoConsole(NULL);
 	if (FAILED(hr)) {
 		printf("Launch failed. Result=%d\n", hr);
 		return hr;
