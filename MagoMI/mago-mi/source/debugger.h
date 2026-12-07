@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string>
 #include <list>
+#include <atomic>
 #include "SmartPtr.h"
 #include "../../DebugEngine/Exec/Types.h"
 #include "../../DebugEngine/Exec/Error.h"
@@ -25,11 +26,12 @@ class Debugger : public MIEventCallback, public CmdInputCallback {
 	bool _quitRequested;
 	bool _verbose;
 	bool _loadCalled;
-	bool _loaded;
-	bool _started;
-	bool _paused;
-	bool _stopped;
-	bool _entryPointContinuePending;
+	// the state flags are set by commands and by events, which come on the engine's thread (_pThread too: not atomic)
+	std::atomic<bool> _loaded;
+	std::atomic<bool> _started;
+	std::atomic<bool> _paused;
+	std::atomic<bool> _stopped;
+	std::atomic<bool> _entryPointContinuePending;
 public:
 	Debugger();
 	virtual ~Debugger();
@@ -98,7 +100,12 @@ public:
 	// start execution
 	virtual bool run(uint64_t requestId = UNSPECIFIED_REQUEST_ID);
 	// resume paused execution
-	virtual bool resume(uint64_t requestId = UNSPECIFIED_REQUEST_ID, DWORD threadId = 0);
+	// reportRunning: answer ^running and print *running (for -exec-run and -exec-continue)
+	virtual bool resume(uint64_t requestId = UNSPECIFIED_REQUEST_ID, DWORD threadId = 0, bool reportRunning = false);
+	// marks the program running before the engine runs it; report: print ^running and *running
+	void setRunning(uint64_t requestId, bool report);
+	// the engine didn't run the program after setRunning(): back at the stop of pThread
+	void runFailed(uint64_t requestId, IDebugThread2 * pThread, const wchar_t * error);
 	// break program if running
 	virtual bool causeBreak(uint64_t requestId = UNSPECIFIED_REQUEST_ID);
 	/// stop program execution
@@ -126,6 +133,7 @@ public:
 		PAUSED_BY_BREAKPOINT,
 		PAUSED_BY_EXCEPTION,
 		PAUSED_BY_BREAK,
+		PAUSED_AFTER_FAILED_RUN, // continue or step failed after the client was told the program runs
 	};
 	DWORD _exceptionCode;
 	std::wstring _exceptionName;
