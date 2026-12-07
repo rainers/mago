@@ -55,6 +55,9 @@ enum MiCommandId {
 	CMD_GDB_SHOW, // -gdb-show
 	CMD_INTERPRETER_EXEC, // -interpreter-exec
 	CMD_DATA_EVALUATE_EXPRESSION, // -data-evaluate-expression
+	CMD_DATA_DISASSEMBLE, // -data-disassemble
+	CMD_DATA_READ_MEMORY_BYTES, // -data-read-memory-bytes
+	CMD_DATA_WRITE_MEMORY_BYTES, // -data-write-memory-bytes
 	CMD_GDB_SET, // -gdb-set
 	CMD_MAINTENANCE, // maintenance
 	CMD_ENABLE_PRETTY_PRINTING, // -enable-pretty-printing
