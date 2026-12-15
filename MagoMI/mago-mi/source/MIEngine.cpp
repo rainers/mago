@@ -467,6 +467,9 @@ HRESULT MIEngine::Init(MIEventCallback * eventCallback) {
 	hr = CComObject<Mago::Engine>::CreateInstance(&pengine);
 	if (FAILED(hr))
 		return hr;
+	// our reference, released in the destructor: CreateInstance returns the engine with none, and
+	// without it deleting the last pending breakpoint (which holds one) freed the engine
+	pengine->AddRef();
 	this->engine = pengine;
 	this->callback = eventCallback;
 	this->debugPort = new MIDebugPort();
