@@ -623,11 +623,15 @@ public:
 		if (dwFields & BPREQI_BPLOCATION) {
 			pBPRequestInfo->dwFields |= BPREQI_BPLOCATION;
 			pBPRequestInfo->bpLocation.bpLocationType = locationType;
+			// the caller releases the returned position (mago's BpRequestInfo does), so it gets
+			// its own reference; without it each call freed one of the engine's references
 			if (locationType == BPLT_CODE_FILE_LINE) {
 				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFileLine.pDocPos = this;
+				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFileLine.pDocPos->AddRef();
 			}
 			else if (locationType == BPLT_CODE_FUNC_OFFSET) {
 				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFuncOffset.pFuncPos = this;
+				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFuncOffset.pFuncPos->AddRef();
 			}
 
 		}
@@ -704,7 +708,6 @@ HRESULT MIEngine::CreatePendingBreakpoint(BreakpointInfoRef & bp) {
 		CRLog::error("Pending breakpoint request creation failed");
 		return hr;
 	}
-	request->AddRef();
 	request->init(bp);
 	hr = engine->CreatePendingBreakpoint(request.Get(), &pPendingBP);
 	if (FAILED(hr)) {

@@ -1226,7 +1226,12 @@ void Debugger::handleBreakpointDeleteCommand(MICommand & cmd) {
 		if (toUlong(cmd.unnamedValues[i], id)) {
 			bp = _breakpointList.findById(id);
 			if (bp.Get()) {
-				if (FAILED(bp->getBoundBreakpoint()->Delete())) {
+				// delete the pending breakpoint, not only its bound one: a pending breakpoint left
+				// in the engine sends an error event when a module it was bound to is unloaded and
+				// no bound breakpoint is left. It also deletes its bound breakpoints, and works for
+				// a breakpoint that isn't bound yet.
+				IDebugPendingBreakpoint2 * pPendingBP = bp->getPendingBreakpoint();
+				if (pPendingBP && FAILED(pPendingBP->Delete())) {
 					CRLog::error("Failed to delete breakpoint");
 				}
 				_breakpointList.removeItem(bp);
@@ -2192,13 +2197,13 @@ HRESULT Debugger::OnDebugBreakpointError(IDebugEngine2 *pEngine,
 	}
 	BreakpointInfoRef bp = _breakpointList.findByPendingBreakpoint(pPendingBP);
 	pPendingBP->Release();
-	bp->error = true;
 	if (!bp.Get()) {
 		// unknown breakpoint
-		CRLog::error("Unknown breakpoint request in OnDebugBreakpointBound");
+		CRLog::error("Unknown breakpoint request in OnDebugBreakpointError");
 		pErrorBp->Release();
 		return E_FAIL;
 	}
+	bp->error = true;
 	//
 	IDebugErrorBreakpointResolution2 * pResolution = NULL;
 	if (FAILED(pErrorBp->GetBreakpointResolution(&pResolution))) {
