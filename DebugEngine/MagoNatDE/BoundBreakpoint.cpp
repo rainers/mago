@@ -111,9 +111,9 @@ namespace Mago
         else if ( !fEnable && (mState != BPS_DISABLED) )
         {
             hr = mProg->RemoveInternalBreakpoint( mAddr, (BPCookie) this );
-            if ( FAILED( hr ) )
-                return hr;
 
+            // The program forgets this breakpoint even when removing it fails, so enabling it
+            // again must set it again.
             mState = BPS_DISABLED;
         }
 
