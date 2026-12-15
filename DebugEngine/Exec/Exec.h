@@ -19,6 +19,9 @@ struct LaunchInfo
     HANDLE          StdError;
     bool            NewConsole;
     bool            Suspend;
+    // "COLSxROWS;INPUT-PIPE;OUTPUT-PIPE": the process gets a pseudo console on these named pipes (see
+    // PseudoConsole.h) instead of the standard handles, or a new console window if it can't be created; or NULL
+    const wchar_t*  PseudoConsole;
 };
 
 

@@ -181,4 +181,12 @@ interface MagoRemoteCmd
         [size_is( size )]
         [length_is( *sizeRead )]
         [out] byte* pdataBuffer );
+
+    // Launch with a pseudo console: "COLSxROWS;INPUT-PIPE;OUTPUT-PIPE" (Exec/PseudoConsole.h).
+    // Added at the end with the same version: older agents report RPC_S_PROCNUM_OUT_OF_RANGE.
+    HRESULT MagoRemoteCmd_LaunchPseudoConsole( 
+        [in] HCTXCMD hContext, 
+        [in] MagoRemote_LaunchInfo* launchInfo, 
+        [in, string] const wchar_t* pseudoConsole, 
+        [out] MagoRemote_ProcInfo* procInfo );
 };

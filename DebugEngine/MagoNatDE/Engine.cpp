@@ -506,6 +506,8 @@ namespace Mago
         info.Suspend = true;
         if ( (dwLaunchFlags & LAUNCH_NEW_CONSOLE) != 0 )
             info.NewConsole = true;
+        if ( !mLaunchPseudoConsole.empty() )
+            info.PseudoConsole = mLaunchPseudoConsole.c_str();
 
         IDebuggerProxy* debugger = NULL;
 

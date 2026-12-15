@@ -248,6 +248,7 @@
     <ClInclude Include="Module.h" />
     <ClInclude Include="PathResolver.h" />
     <ClInclude Include="Process.h" />
+    <ClInclude Include="PseudoConsole.h" />
     <ClInclude Include="targetver.h" />
     <ClInclude Include="Thread.h" />
     <ClInclude Include="ThreadX86.h" />

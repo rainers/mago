@@ -40,6 +40,7 @@ namespace Mago
         RefPtr<RemoteDebuggerProxy> mRemoteDebugger;
         bool                mPollThreadStarted;
         bool                mSentEngineCreate;
+        std::wstring        mLaunchPseudoConsole;
         ProgramMap          mProgs;
         BPMap               mBPs;
         DWORD               mLastBPId;
@@ -136,6 +137,12 @@ namespace Mago
         void OnPendingBPDelete( PendingBreakpoint* pendingBP );
         DWORD GetNextModuleId();
         void ForeachProgram( ProgramCallback* callback );
+        // the next launched process gets a pseudo console: "COLSxROWS;INPUT-PIPE;OUTPUT-PIPE" (see
+        // Exec/PseudoConsole.h), or NULL for none
+        void SetLaunchPseudoConsole( const wchar_t* pseudoConsole )
+        {
+            mLaunchPseudoConsole = pseudoConsole != NULL ? pseudoConsole : L"";
+        }
 
         // Returns true if exception info was found.
         // If found, then returns info in output param. A copy is returned instead 
