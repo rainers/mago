@@ -51,8 +51,11 @@ namespace Mago
         length = GetModuleFileNameW( NULL, agentPathBuf, agentPathLen );
         if ( length == 0 )
             return GetLastHr();
+        if ( length >= agentPathLen )
+            return E_BOUNDS; // the path was truncated
 
         // simple in-place dirname implementation (remove filename)
+        length--;
         while ( length > 0 && agentPathBuf[length] != '\\' )
             length--;
         if ( length == 0 )
@@ -67,22 +70,28 @@ namespace Mago
         if ( dwAttrib == INVALID_FILE_ATTRIBUTES || (dwAttrib & FILE_ATTRIBUTE_DIRECTORY) )
             return E_FAIL;
 
+        // the agent debugs 64-bit programs: not a 32-bit MagoRemote.exe from a Win32 build of the solution
+        DWORD binaryType = 0;
+        if ( !GetBinaryTypeW( agentPathBuf, &binaryType ) || binaryType != SCS_64BIT_BINARY )
+            return E_FAIL;
+
         return S_OK;
     }
 
     HRESULT FindAgentExecutable( wchar_t* agentPathBuf, int agentPathLen )
     {
-        HRESULT hRes = 0;
+        // An agent next to the executable comes with it (mago-mi bundled with an IDE) and has its version: it wins
+        // over the registered one of a Visual D installation, which can be older and lack newer calls. In Visual
+        // Studio, the executable's folder has no agent, so the registry is used as before.
+        HRESULT hResLocal = FindAgentExecutableLocal( agentPathBuf, agentPathLen );
+        if ( hResLocal == S_OK )
+            return S_OK;
 
-        hRes = FindAgentExecutableRegistry( agentPathBuf, agentPathLen );
-        if ( hRes == S_OK )
-            return hRes;
+        if ( FindAgentExecutableRegistry( agentPathBuf, agentPathLen ) == S_OK )
+            return S_OK;
 
-        hRes = FindAgentExecutableLocal( agentPathBuf, agentPathLen );
-        if ( hRes == S_OK )
-            return hRes;
-
-        return hRes;
+        // neither: report why there is no agent next to the executable
+        return hResLocal;
     }
 
     HRESULT StartAgent( const wchar_t* sessionGuidStr )
