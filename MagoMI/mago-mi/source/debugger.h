@@ -88,6 +88,8 @@ public:
 	virtual void handleBreakpointDeleteCommand(MICommand & cmd);
 	// called to handle breakpoint insert command
 	virtual void handleBreakpointInsertCommand(MICommand & cmd);
+	/// creates and binds the engine breakpoints of -f breakpoints inserted before the launch
+	void createDeferredBreakpoints();
 	// called to handle breakpoint enable/disable commands
 	virtual void handleBreakpointEnableCommand(MICommand & cmd, bool enable);
 	// called to handle variable commands
