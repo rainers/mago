@@ -64,6 +64,7 @@ public:
 	void handleDataDisassembleCommand(MICommand & cmd);
 	void handleDataReadMemoryBytesCommand(MICommand & cmd);
 	void handleDataWriteMemoryBytesCommand(MICommand & cmd);
+	void handleDataListRegistersCommand(MICommand & cmd, bool values);
 	// the stack frame of a -data command, or NULL after an error answer (the caller releases the frame)
 	IDebugStackFrame2 * getDataCommandFrame(MICommand & cmd);
 	// called to handle -var-list-children command
