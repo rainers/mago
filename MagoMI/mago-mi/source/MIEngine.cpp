@@ -703,7 +703,8 @@ public:
 	}
 };
 
-HRESULT MIEngine::CreatePendingBreakpoint(BreakpointInfoRef & bp) {
+HRESULT MIEngine::CreatePendingBreakpoint(BreakpointInfo * bp, IDebugPendingBreakpoint2 ** ppPendingBP) {
+	*ppPendingBP = NULL;
 	RefPtr<MIBreakpointRequest> request;
 	IDebugPendingBreakpoint2* pPendingBP;
 	HRESULT hr = MakeCComObject(request);
@@ -722,6 +723,6 @@ HRESULT MIEngine::CreatePendingBreakpoint(BreakpointInfoRef & bp) {
 	// bind also in modules loaded later (the engine skips breakpoints that aren't virtualized):
 	// pending -f breakpoints, and breakpoints in a DLL that is loaded again
 	pPendingBP->Virtualize(TRUE);
-	bp->setPending(pPendingBP);
+	*ppPendingBP = pPendingBP;
 	return S_OK;
 }

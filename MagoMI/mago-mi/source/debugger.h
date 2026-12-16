@@ -22,6 +22,12 @@ class Debugger : public MIEventCallback, public CmdInputCallback {
 	IDebugProgram2 *_pProgram;
 	IDebugThread2 *_pThread;
 	BreakpointInfoList _breakpointList;
+	// guards _breakpointList and its breakpoints' fields: commands change them on the main thread,
+	// events on the engine's thread. Never held while calling the engine (except Release, which
+	// only drops a reference): a command waiting in the engine (Bind() waits for the engine's bind
+	// lock) while holding it would deadlock with the engine's thread, which holds that lock during
+	// a module load and waits here in a breakpoint event.
+	Mutex _bpGuard;
 	VariableObjectList _varList;
 	bool _quitRequested;
 	bool _verbose;
@@ -91,6 +97,8 @@ public:
 	virtual void handleBreakpointInsertCommand(MICommand & cmd);
 	/// creates and binds the engine breakpoints of -f breakpoints inserted before the launch
 	void createDeferredBreakpoints();
+	// finds a breakpoint in the list, under _bpGuard
+	BreakpointInfoRef findBreakpointById(uint64_t id);
 	// called to handle breakpoint enable/disable commands
 	virtual void handleBreakpointEnableCommand(MICommand & cmd, bool enable);
 	// called to handle variable commands
