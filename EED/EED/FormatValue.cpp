@@ -1148,7 +1148,13 @@ namespace MagoEE
             else
                 hr = S_OK;
 
-            if ( fmtdata.outStr.length() < fmtdata.maxLength )
+            if ( pointeeType->IsFunction() )
+            {
+                // a function has no value to show (FormatValue fails for it): address and symbol only
+                if ( !fmtdata.outStr.empty() && fmtdata.outStr.back() == L' ' )
+                    fmtdata.outStr.pop_back();
+            }
+            else if ( fmtdata.outStr.length() < fmtdata.maxLength )
             {
                 DataObject pointeeObj = { 0 };
                 pointeeObj._Type = pointeeType;
