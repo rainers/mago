@@ -110,6 +110,8 @@ static MiCommandInfo MI_COMMANDS[] = {
 	MiCommandInfo(CMD_DATA_DISASSEMBLE, "-data-disassemble", NULL, "disassemble an address range or a function"),
 	MiCommandInfo(CMD_DATA_READ_MEMORY_BYTES, "-data-read-memory-bytes", NULL, "read memory"),
 	MiCommandInfo(CMD_DATA_WRITE_MEMORY_BYTES, "-data-write-memory-bytes", NULL, "write memory"),
+	MiCommandInfo(CMD_DATA_LIST_REGISTER_NAMES, "-data-list-register-names", NULL, "list register names"),
+	MiCommandInfo(CMD_DATA_LIST_REGISTER_VALUES, "-data-list-register-values", NULL, "list register values"),
 	MiCommandInfo(CMD_GDB_SET, "-gdb-set", NULL, ""),
 	MiCommandInfo(CMD_ENABLE_PRETTY_PRINTING, "-enable-pretty-printing", NULL, ""),
 	MiCommandInfo(CMD_MAINTENANCE, NULL, "maintenance", ""),
@@ -343,11 +345,10 @@ void MICommand::handleKnownParams() {
 			valuesParamFound = true;
 		}
 		else if (param == L"--skip-unavailable") {
-			skipUnavailable;
+			skipUnavailable = true;
 			itemsHandled = 1;
 		}
 		else if (param == L"--no-frame-filters") {
-			skipUnavailable;
 			itemsHandled = 1;
 		}
 		if (itemsHandled) {

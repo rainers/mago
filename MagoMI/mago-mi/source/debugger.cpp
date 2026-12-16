@@ -1,6 +1,7 @@
 #include "debugger.h"
 #include "cmdline.h"
 #include "../../DebugEngine/Exec/Log.h"
+#include <algorithm>
 
 void InitDebug()
 {
@@ -342,6 +343,12 @@ void Debugger::onInputLine(std::wstring &s) {
 		break;
 	case CMD_DATA_WRITE_MEMORY_BYTES:
 		handleDataWriteMemoryBytesCommand(cmd);
+		break;
+	case CMD_DATA_LIST_REGISTER_NAMES:
+		handleDataListRegistersCommand(cmd, false);
+		break;
+	case CMD_DATA_LIST_REGISTER_VALUES:
+		handleDataListRegistersCommand(cmd, true);
 		break;
 	case CMD_GDB_SET:
 		CRLog::warn("command -gdb-set is not implemented");
@@ -2787,4 +2794,199 @@ void Debugger::handleDataWriteMemoryBytesCommand(MICommand & cmd) {
 		return;
 	}
 	writeResultMessage(cmd.requestId, L"done");
+}
+
+// -data-list-register-names, -data-list-register-values
+
+// a register of a frame: its name (GDB's where GDB has one) and its value as mago formats it for Visual Studio's
+// Registers window: hexadecimal digits for integers and vectors, a signed decimal for floats; frames above the
+// caller of the top one have only the instruction, stack and frame pointers (the others are zeros, unavailable)
+struct FrameRegister {
+	std::wstring name;
+	std::wstring value;
+	bool unavailable;
+};
+
+static bool isHexDigits(const std::wstring & s) {
+	if (s.empty())
+		return false;
+	for (size_t i = 0; i < s.length(); i++)
+		if (!iswxdigit(s[i]))
+			return false;
+	return true;
+}
+
+// GDB's name of a register mago names for Visual Studio: lower case, and GDB's names of the flags and x87 registers
+static std::wstring gdbRegisterName(std::wstring name) {
+	static const wchar_t * const names[][2] = {
+		{ L"efl", L"eflags" }, { L"ctrl", L"fctrl" }, { L"stat", L"fstat" }, { L"tag", L"ftag" },
+		{ L"fpeip", L"fioff" }, { L"fpedo", L"fooff" }, { NULL, NULL }
+	};
+	for (size_t i = 0; i < name.length(); i++)
+		name[i] = towlower(name[i]);
+	for (size_t i = 0; names[i][0]; i++)
+		if (name == names[i][0])
+			return names[i][1];
+	return name;
+}
+
+// the registers of a frame, in mago's order (CPU, segments, x87, MMX, SSE, SSE2), without mago's views of parts of
+// other registers: the flag bits of EFL, and the XMM registers as floats, doubles and integers (on x64 XMM10 is both
+// a float of xmm1 and the register xmm10: only whole XMM registers have 128-bit values); the numbers are the
+// indexes, the same for every frame of a program (a value is formatted by the register's type, from the
+// architecture's register table, also when the register is unavailable)
+static bool getFrameRegisters(IDebugStackFrame2 * frame, std::vector<FrameRegister> & regs) {
+	static const wchar_t * const flagBits[] = { L"OF", L"DF", L"IF", L"SF", L"ZF", L"AF", L"PF", L"CF", NULL };
+	ULONG groupCount = 0;
+	IEnumDebugPropertyInfo2 * groups = NULL;
+	if (FAILED(frame->EnumProperties(DEBUGPROP_INFO_PROP, 16, guidFilterRegisters, EVAL_TIMEOUT_MS, &groupCount, &groups)) || !groups)
+		return false;
+	for (ULONG g = 0; g < groupCount; g++) {
+		DEBUG_PROPERTY_INFO groupInfo;
+		memset(&groupInfo, 0, sizeof(groupInfo));
+		ULONG fetched = 0;
+		if (FAILED(groups->Next(1, &groupInfo, &fetched)) || fetched != 1)
+			break;
+		IEnumDebugPropertyInfo2 * items = NULL;
+		if (groupInfo.pProperty && SUCCEEDED(groupInfo.pProperty->EnumChildren(DEBUGPROP_INFO_NAME | DEBUGPROP_INFO_VALUE | DEBUGPROP_INFO_ATTRIB, 16,
+				guidFilterRegisters, DBG_ATTRIB_ALL, NULL, EVAL_TIMEOUT_MS, &items)) && items) {
+			for (;;) {
+				DEBUG_PROPERTY_INFO info;
+				memset(&info, 0, sizeof(info));
+				fetched = 0;
+				if (FAILED(items->Next(1, &info, &fetched)) || fetched != 1)
+					break;
+				FrameRegister reg;
+				reg.name = fromBSTR(info.bstrName);
+				reg.value = fromBSTR(info.bstrValue);
+				reg.unavailable = (info.dwFields & DEBUGPROP_INFO_ATTRIB) && (info.dwAttrib & DBG_ATTRIB_VALUE_NAT);
+				if (info.pProperty)
+					info.pProperty->Release();
+				bool view = isOneOf(reg.name, flagBits)
+					|| (reg.name.compare(0, 3, L"XMM") == 0 && !(reg.value.length() == 32 && isHexDigits(reg.value)));
+				if (!view && !reg.name.empty()) {
+					reg.name = gdbRegisterName(reg.name);
+					regs.push_back(reg);
+				}
+			}
+			items->Release();
+		}
+		SysFreeString(groupInfo.bstrName);
+		SysFreeString(groupInfo.bstrFullName);
+		if (groupInfo.pProperty)
+			groupInfo.pProperty->Release();
+	}
+	groups->Release();
+	return !regs.empty();
+}
+
+// a register value in an MI format: integers (up to 16 hexadecimal digits, as wide as the register) in x
+// (hexadecimal), z (hexadecimal with leading zeros), o (octal), t (binary), d and N (signed decimal) or r (as x);
+// vectors (32 digits, the bytes in memory order) in hexadecimal as 128-bit numbers in any format; floats as mago's
+// decimal in any format
+static std::wstring formatRegisterValue(const std::wstring & value, wchar_t fmt) {
+	if (!isHexDigits(value))
+		return value;
+	std::wstring digits;
+	if (value.length() == 32) {
+		for (size_t i = 32; i >= 2; i -= 2)
+			digits += value.substr(i - 2, 2);
+	} else if (value.length() <= 16) {
+		digits = value;
+	} else {
+		return value;
+	}
+	for (size_t i = 0; i < digits.length(); i++)
+		digits[i] = towlower(digits[i]);
+	if (fmt == 'z')
+		return L"0x" + digits;
+	size_t start = digits.find_first_not_of(L'0');
+	std::wstring hex = start == std::wstring::npos ? std::wstring(L"0") : digits.substr(start);
+	if (value.length() == 32 || fmt == 'x' || fmt == 'r')
+		return L"0x" + hex;
+	uint64_t n = 0;
+	parseDigits(digits, 16, n);
+	wchar_t buf[80];
+	if (fmt == 'o') {
+		swprintf_s(buf, n ? L"0%llo" : L"%llo", (unsigned long long)n);
+	} else if (fmt == 't') {
+		size_t len = 0;
+		do {
+			buf[len++] = (n & 1) ? '1' : '0';
+			n >>= 1;
+		} while (n);
+		buf[len] = 0;
+		std::reverse(buf, buf + len);
+	} else {
+		// d, N: signed in the register's width
+		unsigned bits = (unsigned)digits.length() * 4;
+		int64_t v = bits < 64 && (n >> (bits - 1)) ? (int64_t)(n - (1ULL << bits)) : (int64_t)n;
+		swprintf_s(buf, L"%lld", (long long)v);
+	}
+	return buf;
+}
+
+// -data-list-register-names [REGNO...]
+// -data-list-register-values [--skip-unavailable] FMT [REGNO...]
+// the registers of the frame given by --thread and --frame (the current one if not given), all or the given ones;
+// unavailable values are <unavailable>, or left out with --skip-unavailable
+void Debugger::handleDataListRegistersCommand(MICommand & cmd, bool values) {
+	static const wchar_t * const withValue[] = { NULL };
+	static const wchar_t * const formats = L"xztodNr";
+	DataCommandArgs args = parseDataCommandArgs(cmd, withValue);
+	size_t first = values ? 1 : 0;
+	if (values && (args.values.size() < 1 || args.values[0].length() != 1 || !wcschr(formats, args.values[0][0]))) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"-data-list-register-values: Usage: -data-list-register-values [--skip-unavailable] <format> [<regnum1>...<regnumN>] (format: x, z, t, o, d, N or r)"));
+		return;
+	}
+	if (!_paused || _stopped) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"No registers."));
+		return;
+	}
+	IDebugStackFrame2 * frame = getStackFrame(cmd.threadId, cmd.frameId);
+	if (!frame) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"cannot find specified thread or stack frame"));
+		return;
+	}
+	std::vector<FrameRegister> regs;
+	bool ok = getFrameRegisters(frame, regs);
+	frame->Release();
+	if (!ok) {
+		writeErrorMessage(cmd.requestId, std::wstring(L"No registers."));
+		return;
+	}
+	std::vector<size_t> numbers;
+	for (size_t i = first; i < args.values.size(); i++) {
+		uint64_t n = 0;
+		if (!parseDigits(args.values[i], 10, n) || n >= regs.size()) {
+			writeErrorMessage(cmd.requestId, std::wstring(L"bad register number"));
+			return;
+		}
+		numbers.push_back((size_t)n);
+	}
+	if (args.values.size() == first)
+		for (size_t i = 0; i < regs.size(); i++)
+			numbers.push_back(i);
+	WstringBuffer buf;
+	buf.appendUlongIfNonEmpty(cmd.requestId);
+	buf.append(values ? L"^done,register-values=[" : L"^done,register-names=[");
+	bool any = false;
+	for (size_t i = 0; i < numbers.size(); i++) {
+		const FrameRegister & reg = regs[numbers[i]];
+		if (values && reg.unavailable && cmd.skipUnavailable)
+			continue;
+		if (any)
+			buf.append(L",");
+		any = true;
+		if (values) {
+			buf.append(L"{");
+			buf.appendStringParam(L"number", std::to_wstring(numbers[i]));
+			buf.appendStringParam(L"value", reg.unavailable ? std::wstring(L"<unavailable>") : formatRegisterValue(reg.value, args.values[0][0]));
+			buf.append(L"}");
+		} else {
+			buf.appendStringLiteral(reg.name);
+		}
+	}
+	buf.append(L"]");
+	writeStdout(buf.wstr());
 }

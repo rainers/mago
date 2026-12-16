@@ -58,6 +58,8 @@ enum MiCommandId {
 	CMD_DATA_DISASSEMBLE, // -data-disassemble
 	CMD_DATA_READ_MEMORY_BYTES, // -data-read-memory-bytes
 	CMD_DATA_WRITE_MEMORY_BYTES, // -data-write-memory-bytes
+	CMD_DATA_LIST_REGISTER_NAMES, // -data-list-register-names
+	CMD_DATA_LIST_REGISTER_VALUES, // -data-list-register-values
 	CMD_GDB_SET, // -gdb-set
 	CMD_MAINTENANCE, // maintenance
 	CMD_ENABLE_PRETTY_PRINTING, // -enable-pretty-printing
