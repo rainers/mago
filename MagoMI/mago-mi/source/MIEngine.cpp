@@ -467,6 +467,9 @@ HRESULT MIEngine::Init(MIEventCallback * eventCallback) {
 	hr = CComObject<Mago::Engine>::CreateInstance(&pengine);
 	if (FAILED(hr))
 		return hr;
+	// our reference, released in the destructor: CreateInstance returns the engine with none, and
+	// without it deleting the last pending breakpoint (which holds one) freed the engine
+	pengine->AddRef();
 	this->engine = pengine;
 	this->callback = eventCallback;
 	this->debugPort = new MIDebugPort();
@@ -623,11 +626,15 @@ public:
 		if (dwFields & BPREQI_BPLOCATION) {
 			pBPRequestInfo->dwFields |= BPREQI_BPLOCATION;
 			pBPRequestInfo->bpLocation.bpLocationType = locationType;
+			// the caller releases the returned position (mago's BpRequestInfo does), so it gets
+			// its own reference; without it each call freed one of the engine's references
 			if (locationType == BPLT_CODE_FILE_LINE) {
 				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFileLine.pDocPos = this;
+				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFileLine.pDocPos->AddRef();
 			}
 			else if (locationType == BPLT_CODE_FUNC_OFFSET) {
 				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFuncOffset.pFuncPos = this;
+				pBPRequestInfo->bpLocation.bpLocation.bplocCodeFuncOffset.pFuncPos->AddRef();
 			}
 
 		}
@@ -704,7 +711,6 @@ HRESULT MIEngine::CreatePendingBreakpoint(BreakpointInfoRef & bp) {
 		CRLog::error("Pending breakpoint request creation failed");
 		return hr;
 	}
-	request->AddRef();
 	request->init(bp);
 	hr = engine->CreatePendingBreakpoint(request.Get(), &pPendingBP);
 	if (FAILED(hr)) {
