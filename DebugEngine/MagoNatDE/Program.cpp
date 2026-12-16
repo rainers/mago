@@ -795,9 +795,13 @@ namespace Mago
         }
 
         // You can deadlock with the event callback, if you clear a BP while the BP table is locked.
+        // Forget the address even if this fails: the memory is gone when the module was unloaded, and
+        // a module loaded there again needs the breakpoint written again (SetInternalBreakpoint
+        // doesn't write it for an address it knows). Exec has no breakpoint left at the address
+        // after a failure either: it fails before patching anything when the process has ended or
+        // the breakpoint isn't set, and MachineX86Base::RemoveBreakpointInternal forgets it even when
+        // unpatching fails. Only a broken connection to a remote agent can leave one behind.
         hr = mDebugger->RemoveBreakpoint( mCoreProc, address );
-        if ( FAILED( hr ) )
-            return hr;
 
         // check everything again, in case anything changed since the last time we locked the table
         {
@@ -820,7 +824,7 @@ namespace Mago
             }
         }
 
-        return S_OK;
+        return hr;
     }
 
     HRESULT Program::EnumBPCookies( Address64 address, std::vector< BPCookie >& iter )
