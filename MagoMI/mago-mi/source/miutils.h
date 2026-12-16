@@ -340,7 +340,9 @@ struct IDebugPendingBreakpoint2;
 class BreakpointInfo : public RefCountedBase {
 private:
 	IDebugPendingBreakpoint2 * _pendingBreakpoint;
-	IDebugBoundBreakpoint2 * _boundBreakpoint;
+	/// one per address the breakpoint is bound to (a template instantiated more than once, the same
+	/// code in the executable and a DLL), each with its own reference
+	std::vector<IDebugBoundBreakpoint2 *> _boundBreakpoints;
 public:
 	uint64_t id;
 	uint64_t requestId;
@@ -359,6 +361,9 @@ public:
 	bool temporary;
 	bool bound;
 	bool error;
+	/// true while -break-insert binds it: the engine sends the bound or error event from Bind(),
+	/// and the insert command reports the result
+	bool inserting;
 	std::wstring errorMessage;
 	BreakpointInfo();
 	virtual ~BreakpointInfo();
@@ -376,10 +381,16 @@ public:
 	bool bind();
 
 	void setPending(IDebugPendingBreakpoint2 * pPendingBp);
-	void setBound(IDebugBoundBreakpoint2 * pBoundBp);
+	/// adds a bound breakpoint and takes over the caller's reference to it
+	void addBound(IDebugBoundBreakpoint2 * pBoundBp);
+	/// removes a bound breakpoint (its module was unloaded); returns its index, or -1
+	ptrdiff_t removeBound(IDebugBoundBreakpoint2 * pBoundBp);
+	/// no bound breakpoint left: pending again, until a module with its code is loaded
+	void setUnbound();
 	void setBindError();
 	IDebugPendingBreakpoint2 * getPendingBreakpoint() { return _pendingBreakpoint; }
-	IDebugBoundBreakpoint2 * getBoundBreakpoint() { return _boundBreakpoint; }
+	const std::vector<IDebugBoundBreakpoint2 *> & getBoundBreakpoints() { return _boundBreakpoints; }
+	bool hasBoundBreakpoint(IDebugBoundBreakpoint2 * pBoundBp);
 
 };
 

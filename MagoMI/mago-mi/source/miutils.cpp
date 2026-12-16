@@ -529,7 +529,7 @@ BreakpointInfoRef BreakpointInfoList::findByPendingBreakpoint(IDebugPendingBreak
 
 BreakpointInfoRef BreakpointInfoList::findByBoundBreakpoint(IDebugBoundBreakpoint2 * bp) {
 	for (size_t i = 0; i < size(); i++)
-		if (at(i)->getBoundBreakpoint() == bp)
+		if (at(i)->hasBoundBreakpoint(bp))
 			return at(i);
 	return BreakpointInfoRef();
 }
@@ -553,7 +553,6 @@ bool BreakpointInfoList::removeItem(BreakpointInfoRef & bp) {
 
 BreakpointInfo::BreakpointInfo() 
 	: _pendingBreakpoint(NULL)
-	, _boundBreakpoint(NULL)
 	, id(0)
 	, requestId(0)
 	, line(0)
@@ -564,6 +563,7 @@ BreakpointInfo::BreakpointInfo()
 	, temporary(false)
 	, bound(false)
 	, error(false)
+	, inserting(false)
 {
 }
 
@@ -578,10 +578,43 @@ void BreakpointInfo::setPending(IDebugPendingBreakpoint2 * pPendingBp) {
 	_pendingBreakpoint = pPendingBp;
 }
 
-void BreakpointInfo::setBound(IDebugBoundBreakpoint2 * pBoundBp) {
-	_boundBreakpoint = pBoundBp;
+void BreakpointInfo::addBound(IDebugBoundBreakpoint2 * pBoundBp) {
+	if (hasBoundBreakpoint(pBoundBp))
+		pBoundBp->Release(); // known already (a bound event lists all of them): keep one reference
+	else
+		_boundBreakpoints.push_back(pBoundBp);
 	pending = false;
 	bound = true;
+}
+
+ptrdiff_t BreakpointInfo::removeBound(IDebugBoundBreakpoint2 * pBoundBp) {
+	for (size_t i = 0; i < _boundBreakpoints.size(); i++) {
+		if (_boundBreakpoints[i] == pBoundBp) {
+			_boundBreakpoints.erase(_boundBreakpoints.begin() + i);
+			pBoundBp->Release();
+			return (ptrdiff_t)i;
+		}
+	}
+	return -1;
+}
+
+bool BreakpointInfo::hasBoundBreakpoint(IDebugBoundBreakpoint2 * pBoundBp) {
+	for (size_t i = 0; i < _boundBreakpoints.size(); i++)
+		if (_boundBreakpoints[i] == pBoundBp)
+			return true;
+	return false;
+}
+
+void BreakpointInfo::setUnbound() {
+	for (size_t i = 0; i < _boundBreakpoints.size(); i++)
+		_boundBreakpoints[i]->Release();
+	_boundBreakpoints.clear();
+	bound = false;
+	pending = true;
+	address.clear();
+	functionName.clear();
+	moduleName.clear();
+	boundLine = 0;
 }
 
 void BreakpointInfo::setBindError() {
@@ -602,8 +635,8 @@ bool BreakpointInfo::bind() {
 BreakpointInfo::~BreakpointInfo() {
 	if (_pendingBreakpoint)
 		_pendingBreakpoint->Release();
-	if (_boundBreakpoint)
-		_boundBreakpoint->Release();
+	for (size_t i = 0; i < _boundBreakpoints.size(); i++)
+		_boundBreakpoints[i]->Release();
 }
 
 static const wchar_t * sourceFileExtensions[] = {
