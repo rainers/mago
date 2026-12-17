@@ -1148,9 +1148,10 @@ namespace MagoEE
             else
                 hr = S_OK;
 
-            if ( pointeeType->IsFunction() )
+            if ( pointeeType->GetBackingTy() == Tvoid || pointeeType->IsFunction() )
             {
-                // a function has no value to show (FormatValue fails for it): address and symbol only
+                // no value to show for void or a function (FormatValue fails for it): address and symbol only,
+                // as in the HasChildren check of EED.cpp
                 if ( !fmtdata.outStr.empty() && fmtdata.outStr.back() == L' ' )
                     fmtdata.outStr.pop_back();
             }
