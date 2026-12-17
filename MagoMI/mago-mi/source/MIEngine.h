@@ -214,5 +214,6 @@ public:
 		const wchar_t * pszDir,
 		const wchar_t * pszTerminalNamedPipe);
 	HRESULT ResumeProcess();
-	HRESULT CreatePendingBreakpoint(BreakpointInfoRef & bp);
+	/// creates the engine's pending breakpoint for bp; the caller stores it in bp (setPending)
+	HRESULT CreatePendingBreakpoint(BreakpointInfo * bp, IDebugPendingBreakpoint2 ** ppPendingBP);
 };

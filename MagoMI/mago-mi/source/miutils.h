@@ -3,6 +3,7 @@
 #include <string>
 #include <array>
 #include <vector>
+#include <atomic>
 #include <stdint.h>
 #include "logger.h"
 #include "../../Include/SmartPtr.h"
@@ -322,9 +323,14 @@ inline bool endsWith(std::wstring const & value, std::wstring const & ending)
 
 class RefCountedBase {
 private:
-	int refCount;
+	// atomic: references to breakpoints are taken and dropped by commands and by events, which
+	// come on the engine's thread
+	std::atomic<int> refCount;
 public:
 	RefCountedBase() : refCount(0) {}
+	// a copy is a new object: no references yet
+	RefCountedBase(const RefCountedBase &) : refCount(0) {}
+	RefCountedBase & operator = (const RefCountedBase &) { return *this; }
 	virtual ~RefCountedBase() {}
 	void AddRef() {
 		refCount++;

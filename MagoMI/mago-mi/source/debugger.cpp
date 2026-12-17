@@ -1121,6 +1121,7 @@ void Debugger::handleThreadInfoCommand(MICommand & cmd, bool idsOnly) {
 
 // called to handle breakpoint list command
 void Debugger::handleBreakpointListCommand(MICommand & cmd) {
+	TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
 	WstringBuffer buf;
 	buf.appendUlongIfNonEmpty(cmd.requestId);
 	buf.append(L"^done,");
@@ -1144,6 +1145,11 @@ void Debugger::handleBreakpointListCommand(MICommand & cmd) {
 	writeStdout(buf.wstr());
 }
 
+BreakpointInfoRef Debugger::findBreakpointById(uint64_t id) {
+	TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+	return _breakpointList.findById(id);
+}
+
 // called to handle breakpoint enable/disable commands
 void Debugger::handleBreakpointEnableCommand(MICommand & cmd, bool enable) {
 	// check all ids
@@ -1153,7 +1159,7 @@ void Debugger::handleBreakpointEnableCommand(MICommand & cmd, bool enable) {
 		uint64_t id;
 		BreakpointInfoRef bp;
 		if (toUlong(cmd.unnamedValues[i], id)) {
-			bp = _breakpointList.findById(id);
+			bp = findBreakpointById(id);
 			if (bp.Get()) {
 				// OK
 				foundValidIds = true;
@@ -1179,21 +1185,37 @@ void Debugger::handleBreakpointEnableCommand(MICommand & cmd, bool enable) {
 		uint64_t id;
 		BreakpointInfoRef bp;
 		if (toUlong(cmd.unnamedValues[i], id)) {
-			bp = _breakpointList.findById(id);
+			bp = findBreakpointById(id);
 			if (bp.Get()) {
 				// the pending breakpoint's state applies to later bindings (a pending -f
-				// breakpoint), the bound breakpoint's to the current one
-				IDebugPendingBreakpoint2 * pPendingBP = bp->getPendingBreakpoint();
+				// breakpoint), the bound breakpoints' to the current ones. The engine is called
+				// without _bpGuard. The state is recorded first: a bound event that adds bound
+				// breakpoints after the copy below sets them to it (OnDebugBreakpointBound).
+				IDebugPendingBreakpoint2 * pPendingBP = NULL;
+				{
+					TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+					bp->enabled = enable;
+					pPendingBP = bp->getPendingBreakpoint();
+				}
 				if (pPendingBP && FAILED(pPendingBP->Enable(enable ? TRUE : FALSE))) {
 					CRLog::error("Failed to enable/disable breakpoint");
 				}
-				const std::vector<IDebugBoundBreakpoint2 *> & boundBPs = bp->getBoundBreakpoints();
+				std::vector<IDebugBoundBreakpoint2 *> boundBPs;
+				{
+					TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+					boundBPs = bp->getBoundBreakpoints();
+					for (size_t j = 0; j < boundBPs.size(); j++)
+						boundBPs[j]->AddRef();
+				}
 				for (size_t j = 0; j < boundBPs.size(); j++) {
-					if (FAILED(boundBPs[j]->Enable(enable ? TRUE : FALSE))) {
+					HRESULT hr = boundBPs[j]->Enable(enable ? TRUE : FALSE);
+					// E_BP_DELETED: its module was unloaded meanwhile
+					if (FAILED(hr) && hr != E_BP_DELETED) {
 						CRLog::error("Failed to enable/disable breakpoint");
 					}
+					boundBPs[j]->Release();
 				}
-				bp->enabled = enable;
+				TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
 				WstringBuffer buf;
 				buf.append(L"=breakpoint-modified,bkpt=");
 				bp->printBreakpointInfo(buf);
@@ -1214,7 +1236,7 @@ void Debugger::handleBreakpointDeleteCommand(MICommand & cmd) {
 		uint64_t id;
 		BreakpointInfoRef bp;
 		if (toUlong(cmd.unnamedValues[i], id)) {
-			bp = _breakpointList.findById(id);
+			bp = findBreakpointById(id);
 			if (bp.Get()) {
 				// OK
 				foundValidIds = true;
@@ -1240,16 +1262,21 @@ void Debugger::handleBreakpointDeleteCommand(MICommand & cmd) {
 		uint64_t id;
 		BreakpointInfoRef bp;
 		if (toUlong(cmd.unnamedValues[i], id)) {
-			bp = _breakpointList.findById(id);
+			bp = findBreakpointById(id);
 			if (bp.Get()) {
 				// delete the pending breakpoint, not only its bound one: a pending breakpoint left
 				// in the engine sends an error event when a module it was bound to is unloaded and
 				// no bound breakpoint is left. It also deletes its bound breakpoints, and works for
-				// a breakpoint that isn't bound yet.
-				IDebugPendingBreakpoint2 * pPendingBP = bp->getPendingBreakpoint();
+				// a breakpoint that isn't bound yet. The engine is called without _bpGuard.
+				IDebugPendingBreakpoint2 * pPendingBP = NULL;
+				{
+					TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+					pPendingBP = bp->getPendingBreakpoint();
+				}
 				if (pPendingBP && FAILED(pPendingBP->Delete())) {
 					CRLog::error("Failed to delete breakpoint");
 				}
+				TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
 				_breakpointList.removeItem(bp);
 			}
 		}
@@ -1258,13 +1285,26 @@ void Debugger::handleBreakpointDeleteCommand(MICommand & cmd) {
 }
 
 void Debugger::createDeferredBreakpoints() {
-	for (size_t i = 0; i < _breakpointList.size(); i++) {
-		BreakpointInfoRef bp = _breakpointList[i];
-		if (bp->getPendingBreakpoint())
-			continue;
-		if (FAILED(_engine->CreatePendingBreakpoint(bp))) {
+	std::vector<BreakpointInfoRef> deferred;
+	{
+		TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+		for (size_t i = 0; i < _breakpointList.size(); i++) {
+			if (!_breakpointList[i]->getPendingBreakpoint())
+				deferred.push_back(_breakpointList[i]);
+		}
+	}
+	for (size_t i = 0; i < deferred.size(); i++) {
+		BreakpointInfoRef & bp = deferred[i];
+		// without _bpGuard: it calls the engine. No event finds bp before setPending, so only this
+		// thread uses it.
+		IDebugPendingBreakpoint2 * pPendingBP = NULL;
+		if (FAILED(_engine->CreatePendingBreakpoint(bp.Get(), &pPendingBP))) {
 			CRLog::error("Failed to create breakpoint %d", (int)bp->id);
 			continue;
+		}
+		{
+			TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+			bp->setPending(pPendingBP);
 		}
 		// a bound event reports it with =breakpoint-modified; after an error it stays pending
 		bp->bind();
@@ -1288,6 +1328,7 @@ void Debugger::handleBreakpointInsertCommand(MICommand & cmd) {
 			// -f before the program is launched: the engine sends a breakpoint's events to the
 			// callback it has when the breakpoint is created, and it gets one only at the launch.
 			// The engine breakpoint is created after the launch (createDeferredBreakpoints).
+			TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
 			_breakpointList.addItem(bp);
 			bp->assignId();
 			WstringBuffer buf;
@@ -1297,35 +1338,45 @@ void Debugger::handleBreakpointInsertCommand(MICommand & cmd) {
 			writeStdout(buf.wstr());
 			return;
 		}
-		HRESULT hr = _engine->CreatePendingBreakpoint(bp);
+		// not in the list yet: no event finds it, so no lock is needed until it is added
+		IDebugPendingBreakpoint2 * pPendingBP = NULL;
+		HRESULT hr = _engine->CreatePendingBreakpoint(bp.Get(), &pPendingBP);
 		if (FAILED(hr)) {
 			writeErrorMessage(cmd.requestId, std::wstring(L"Failed to add breakpoint"));
 			return;
 		}
-		_breakpointList.addItem(bp);
+		bp->setPending(pPendingBP);
+		{
+			TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+			// events report nothing for it until this command has written its result
+			bp->inserting = true;
+			_breakpointList.addItem(bp);
+		}
 		// the engine sends the bound or error event from Bind(), on this thread
-		bp->inserting = true;
 		bool bindRequested = bp->bind();
-		bp->inserting = false;
-		// not bound: an error, unless -f asked for a pending breakpoint, which binds when a
-		// module with its code is loaded
-		if (!bp->bound && !(bp->pending && bindRequested)) {
-			// delete it in the engine too, else it would still bind later
-			IDebugPendingBreakpoint2 * pPendingBP = bp->getPendingBreakpoint();
-			if (pPendingBP && FAILED(pPendingBP->Delete())) {
-				CRLog::error("Failed to delete breakpoint");
+		std::wstring error;
+		{
+			TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+			// not bound: an error, unless -f asked for a pending breakpoint, which binds when a
+			// module with its code is loaded
+			if (bp->bound || (bp->pending && bindRequested)) {
+				bp->inserting = false;
+				bp->assignId();
+				WstringBuffer buf;
+				buf.appendUlongIfNonEmpty(cmd.requestId);
+				buf.append(L"^done,bkpt=");
+				bp->printBreakpointInfo(buf);
+				writeStdout(buf.wstr());
+				return;
 			}
 			_breakpointList.removeItem(bp);
-			writeErrorMessage(cmd.requestId, bp->errorMessage.empty() ? std::wstring(L"Failed to bind breakpoint") : bp->errorMessage);
-			return;
+			error = bp->errorMessage.empty() ? std::wstring(L"Failed to bind breakpoint") : bp->errorMessage;
 		}
-		bp->assignId();
-		WstringBuffer buf;
-		buf.appendUlongIfNonEmpty(cmd.requestId);
-		buf.append(L"^done,bkpt=");
-		bp->printBreakpointInfo(buf);
-		writeStdout(buf.wstr());
-		//writeDebuggerMessage(std::wstring(L"added pending breakpoint"));
+		// delete it in the engine too, else it would still bind later
+		if (FAILED(pPendingBP->Delete())) {
+			CRLog::error("Failed to delete breakpoint");
+		}
+		writeErrorMessage(cmd.requestId, error);
 	}
 	else {
 		writeErrorMessage(cmd.requestId, L"Invalid breakpoint parameters");
@@ -1646,8 +1697,15 @@ void Debugger::paused(IDebugThread2 * pThread, PauseReason reason, uint64_t requ
 		buf.appendUlongParamAsString(L"signal-code", _exceptionCode, ',');
 	}
 	if (reason == PAUSED_BY_BREAKPOINT && bp) {
-		buf.appendStringParam(L"disp", std::wstring(bp->temporary ? L"del" : L"keep"));
-		buf.appendUlongParamAsString(L"bkptno", bp->id);
+		bool temporary;
+		uint64_t id;
+		{
+			TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+			temporary = bp->temporary;
+			id = bp->id;
+		}
+		buf.appendStringParam(L"disp", std::wstring(temporary ? L"del" : L"keep"));
+		buf.appendUlongParamAsString(L"bkptno", id);
 	}
 	if (hasContext) {
 		buf.append(L",frame=");
@@ -2104,6 +2162,7 @@ HRESULT Debugger::OnDebugBreakpoint(IDebugEngine2 *pEngine,
 			IDebugBoundBreakpoint2 * pBoundBP = NULL;
 			ULONG fetched = 0;
 			if (SUCCEEDED(pEnum->Next(1, &pBoundBP, &fetched)) && fetched == 1) {
+				TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
 				bp = _breakpointList.findByBoundBreakpoint(pBoundBP);
 				pBoundBP->Release();
 			}
@@ -2117,16 +2176,21 @@ HRESULT Debugger::OnDebugBreakpoint(IDebugEngine2 *pEngine,
 	return S_OK;
 }
 
-/// sets the address, function and line shown for a breakpoint from one of its bound breakpoints
-static void setBoundLocation(BreakpointInfo * bp, IDebugBoundBreakpoint2 * boundBp) {
-	bp->address.clear();
-	bp->functionName.clear();
-	bp->moduleName.clear();
-	bp->boundLine = 0;
+/// the address, function and line shown for a breakpoint, from one of its bound breakpoints
+struct BoundLocation {
+	std::wstring address;
+	std::wstring functionName;
+	std::wstring moduleName;
+	int line = 0;
+};
+
+/// reads a bound breakpoint's location; it calls the engine, so not under _bpGuard
+static BoundLocation getBoundLocation(IDebugBoundBreakpoint2 * boundBp) {
+	BoundLocation loc;
 	IDebugBreakpointResolution2 * pBPResolution = NULL;
 	if (FAILED(boundBp->GetBreakpointResolution(&pBPResolution))) {
 		CRLog::error("no breakpoint resolution");
-		return;
+		return loc;
 	}
 	BP_TYPE bpType;
 	pBPResolution->GetBreakpointType(&bpType);
@@ -2135,7 +2199,7 @@ static void setBoundLocation(BreakpointInfo * bp, IDebugBoundBreakpoint2 * bound
 	if (FAILED(pBPResolution->GetResolutionInfo(BPRESI_BPRESLOCATION, &bpResolutionInfo))) {
 		CRLog::error("failed to get breakpoint resolution info");
 		pBPResolution->Release();
-		return;
+		return loc;
 	}
 	IDebugCodeContext2* context = bpResolutionInfo.bpResLocation.bpResLocation.bpresCode.pCodeContext;
 	if (context) {
@@ -2153,7 +2217,7 @@ static void setBoundLocation(BreakpointInfo * bp, IDebugBoundBreakpoint2 * bound
 			}
 			TEXT_POSITION beginPos, endPos;
 			if (SUCCEEDED(pSrcCtxt->GetSourceRange(&beginPos, &endPos))) {
-				bp->boundLine = beginPos.dwLine + 1;
+				loc.line = beginPos.dwLine + 1;
 				CRLog::debug("Breakpoint bound to line %d", beginPos.dwLine);
 			}
 			BSTR debugCodeContextName = NULL;
@@ -2173,13 +2237,13 @@ static void setBoundLocation(BreakpointInfo * bp, IDebugBoundBreakpoint2 * bound
 		if (SUCCEEDED(context->GetInfo(CIF_ALLFIELDS, &info))) {
 			//int fnLine = info.posFunctionOffset.dwLine;
 			if (info.bstrFunction && info.bstrAddressOffset)
-				bp->functionName = std::wstring(info.bstrFunction) + std::wstring(info.bstrAddressOffset);
+				loc.functionName = std::wstring(info.bstrFunction) + std::wstring(info.bstrAddressOffset);
 			else if (info.bstrFunction)
-				bp->functionName = info.bstrFunction;
+				loc.functionName = info.bstrFunction;
 			if (info.bstrAddress)
-				bp->address = info.bstrAddress;
+				loc.address = info.bstrAddress;
 			if (info.bstrModuleUrl)
-				bp->moduleName = info.bstrModuleUrl;
+				loc.moduleName = info.bstrModuleUrl;
 			if (info.bstrModuleUrl) SysFreeString(info.bstrModuleUrl);
 			if (info.bstrAddress) SysFreeString(info.bstrAddress);
 			if (info.bstrAddressAbsolute) SysFreeString(info.bstrAddressAbsolute);
@@ -2189,6 +2253,25 @@ static void setBoundLocation(BreakpointInfo * bp, IDebugBoundBreakpoint2 * bound
 		context->Release();
 	}
 	pBPResolution->Release();
+	return loc;
+}
+
+/// shows loc as the breakpoint's location (under _bpGuard)
+static void setBoundLocation(BreakpointInfo * bp, const BoundLocation & loc) {
+	bp->address = loc.address;
+	bp->functionName = loc.functionName;
+	bp->moduleName = loc.moduleName;
+	bp->boundLine = loc.line;
+}
+
+/// writes =breakpoint-modified for a breakpoint changed by an event (under _bpGuard)
+static void writeBreakpointModified(BreakpointInfo * bp) {
+	if (bp->inserting)
+		return; // the insert command reports it
+	WstringBuffer buf;
+	buf.append(L"=breakpoint-modified,bkpt=");
+	bp->printBreakpointInfo(buf);
+	writeStdout(buf.wstr());
 }
 
 HRESULT Debugger::OnDebugBreakpointBound(IDebugEngine2 *pEngine,
@@ -2199,46 +2282,82 @@ HRESULT Debugger::OnDebugBreakpointBound(IDebugEngine2 *pEngine,
 {
 	UNUSED_EVENT_PARAMS;
 	DUMP_EVENT(OnDebugBreakpointBound);
+	// the engine calls first, without _bpGuard
 	IDebugPendingBreakpoint2 * pPendingBP = NULL;
 	if (FAILED(pEvent->GetPendingBreakpoint(&pPendingBP))) {
 		CRLog::error("Cannot get pending breakpoint in OnDebugBreakpointBound");
 		return E_FAIL;
 	}
-	BreakpointInfoRef bp = _breakpointList.findByPendingBreakpoint(pPendingBP);
-	pPendingBP->Release();
-	if (!bp.Get()) {
-		// unknown breakpoint
-		CRLog::error("Unknown breakpoint request in OnDebugBreakpointBound");
-		return E_FAIL;
-	}
 	IEnumDebugBoundBreakpoints2 * pEnum = NULL;
 	if (FAILED(pEvent->EnumBoundBreakpoints(&pEnum))) {
 		CRLog::error("Failed to get enum of bound breakpoints");
+		pPendingBP->Release();
 		return E_FAIL;
 	}
 	// all of them: a breakpoint can be bound at several addresses
-	bool wasBound = bp->bound;
+	std::vector<IDebugBoundBreakpoint2 *> boundBPs;
 	IDebugBoundBreakpoint2 * boundBp = NULL;
 	ULONG fetched = 0;
 	while (pEnum->Next(1, &boundBp, &fetched) == S_OK && fetched == 1) {
-		bp->addBound(boundBp);
+		boundBPs.push_back(boundBp);
 		boundBp = NULL;
 	}
 	pEnum->Release();
-	if (!bp->bound) {
-		CRLog::error("No bound breakpoints in OnDebugBreakpointBound");
-		return E_FAIL;
+	// shown if the breakpoint wasn't bound before
+	BoundLocation loc;
+	if (!boundBPs.empty())
+		loc = getBoundLocation(boundBPs[0]);
+
+	// declared before the guards: the last reference may go here, and ~BreakpointInfo releases
+	// engine objects, so not under _bpGuard
+	BreakpointInfoRef bp;
+	bool enabled;
+	{
+		TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+		bp = _breakpointList.findByPendingBreakpoint(pPendingBP);
+		pPendingBP->Release();
+		if (!bp.Get()) {
+			// unknown breakpoint
+			CRLog::error("Unknown breakpoint request in OnDebugBreakpointBound");
+			for (size_t i = 0; i < boundBPs.size(); i++)
+				boundBPs[i]->Release();
+			return E_FAIL;
+		}
+		bool wasBound = bp->bound;
+		for (size_t i = 0; i < boundBPs.size(); i++) {
+			boundBPs[i]->AddRef(); // kept for the Enable call below
+			bp->addBound(boundBPs[i]);
+		}
+		if (!bp->bound) {
+			CRLog::error("No bound breakpoints in OnDebugBreakpointBound");
+			return E_FAIL;
+		}
+		enabled = bp->enabled;
+		if (!wasBound) {
+			setBoundLocation(bp.Get(), loc);
+			// bound later: a pending (-f) breakpoint when a module with its code was loaded
+			writeBreakpointModified(bp.Get());
+		}
+		// else bound at more addresses: the first one is shown
 	}
-	if (wasBound)
-		return S_OK; // bound at more addresses: the first one is shown
-	setBoundLocation(bp.Get(), bp->getBoundBreakpoints()[0]);
-	if (!bp->inserting) {
-		// bound later: a pending (-f) breakpoint when a module with its code was loaded
-		WstringBuffer buf;
-		buf.append(L"=breakpoint-modified,bkpt=");
-		bp->printBreakpointInfo(buf);
-		writeStdout(buf.wstr());
+	// the engine created them in the pending breakpoint's state; -break-enable/-break-disable
+	// changes that and copies the bound breakpoints in two steps, so ones bound in between would
+	// keep the old state. Enable() does nothing if the state is the same. Again until the state
+	// read after the calls is the one set: a command that changed it meanwhile may have set these
+	// before our calls.
+	for (;;) {
+		for (size_t i = 0; i < boundBPs.size(); i++) {
+			HRESULT hr = boundBPs[i]->Enable(enabled ? TRUE : FALSE);
+			if (FAILED(hr) && hr != E_BP_DELETED)
+				CRLog::error("Failed to enable/disable breakpoint");
+		}
+		TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+		if (bp->enabled == enabled)
+			break;
+		enabled = bp->enabled;
 	}
+	for (size_t i = 0; i < boundBPs.size(); i++)
+		boundBPs[i]->Release();
 	return S_OK;
 }
 
@@ -2253,6 +2372,7 @@ HRESULT Debugger::OnDebugBreakpointError(IDebugEngine2 *pEngine,
 	IDebugErrorBreakpoint2 * pErrorBp = NULL;
 	if (_paused || !_started) // not while the program runs
 		_cmdinput.enable(true);
+	// the engine calls first, without _bpGuard
 	if (FAILED(pEvent->GetErrorBreakpoint(&pErrorBp))) {
 		CRLog::error("pEvent->GetErrorBreakpoint failed");
 		return E_FAIL;
@@ -2264,31 +2384,43 @@ HRESULT Debugger::OnDebugBreakpointError(IDebugEngine2 *pEngine,
 		pErrorBp->Release();
 		return E_FAIL;
 	}
-	BreakpointInfoRef bp = _breakpointList.findByPendingBreakpoint(pPendingBP);
+	bool hasResolution = false;
+	bool hasMessage = false;
+	std::wstring msg;
+	IDebugErrorBreakpointResolution2 * pResolution = NULL;
+	if (SUCCEEDED(pErrorBp->GetBreakpointResolution(&pResolution))) {
+		hasResolution = true;
+		BP_ERROR_RESOLUTION_INFO info;
+		memset(&info, 0, sizeof(info));
+		if (SUCCEEDED(pResolution->GetResolutionInfo(BPERESI_TYPE | BPERESI_MESSAGE, &info))) {
+			if (info.bstrMessage) {
+				msg = info.bstrMessage;
+				SysFreeString(info.bstrMessage);
+			}
+			hasMessage = true;
+		}
+		pResolution->Release();
+	}
+	pErrorBp->Release();
+
+	// declared before the guard: the last reference may go here, and ~BreakpointInfo releases
+	// engine objects, so not under _bpGuard
+	BreakpointInfoRef bp;
+	TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+	bp = _breakpointList.findByPendingBreakpoint(pPendingBP);
 	pPendingBP->Release();
 	if (!bp.Get()) {
 		// unknown breakpoint
 		CRLog::error("Unknown breakpoint request in OnDebugBreakpointError");
-		pErrorBp->Release();
 		return E_FAIL;
 	}
 	bp->error = true;
-	//
-	IDebugErrorBreakpointResolution2 * pResolution = NULL;
-	if (FAILED(pErrorBp->GetBreakpointResolution(&pResolution))) {
-		pErrorBp->Release();
+	if (!hasResolution)
 		return E_FAIL;
-	}
-	pErrorBp->Release();
-	BP_ERROR_RESOLUTION_INFO info;
-	memset(&info, 0, sizeof(info));
-	if (SUCCEEDED(pResolution->GetResolutionInfo(BPERESI_TYPE | BPERESI_MESSAGE, &info))) {
-		std::wstring msg = info.bstrMessage;
-		SysFreeString(info.bstrMessage);
+	if (hasMessage) {
 		bp->errorMessage = msg;
 		CRLog::info("Breakpoint binding error: %s", toUtf8z(msg));
 	}
-	pResolution->Release();
 	// while inserting, the insert command reports the error (or keeps a pending -f breakpoint).
 	// Later errors come when a module the breakpoint was bound to is unloaded: it stays, and
 	// binds again when a module with its code is loaded.
@@ -2309,27 +2441,46 @@ HRESULT Debugger::OnDebugBreakpointUnbound(IDebugEngine2 *pEngine,
 		CRLog::error("Cannot get bound breakpoint in OnDebugBreakpointUnbound");
 		return E_FAIL;
 	}
-	BreakpointInfoRef bp = _breakpointList.findByBoundBreakpoint(pBoundBP);
-	ptrdiff_t index = bp.Get() ? bp->removeBound(pBoundBP) : -1;
-	pBoundBP->Release();
-	if (index < 0)
-		return S_OK; // a deleted breakpoint's
-	// its module was unloaded: the engine disposed the bound breakpoint
-	if (bp->getBoundBreakpoints().empty()) {
-		// pending again: binds when a module with its code is loaded
-		bp->setUnbound();
+	// declared before the guards: the last reference may go here, and ~BreakpointInfo releases
+	// engine objects, so not under _bpGuard
+	BreakpointInfoRef bp;
+	IDebugBoundBreakpoint2 * pNewFirst = NULL;
+	{
+		TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+		bp = _breakpointList.findByBoundBreakpoint(pBoundBP);
+		ptrdiff_t index = bp.Get() ? bp->removeBound(pBoundBP) : -1;
+		pBoundBP->Release();
+		if (index < 0)
+			return S_OK; // a deleted breakpoint's
+		// its module was unloaded: the engine disposed the bound breakpoint
+		if (bp->getBoundBreakpoints().empty()) {
+			// pending again: binds when a module with its code is loaded
+			bp->setUnbound();
+			writeBreakpointModified(bp.Get());
+			return S_OK;
+		}
+		if (index != 0)
+			return S_OK; // the shown address is still bound
+		// the shown address is gone: show the next one, read without _bpGuard
+		pNewFirst = bp->getBoundBreakpoints()[0];
+		pNewFirst->AddRef();
 	}
-	else if (index == 0) {
-		// the shown address is gone: show the next one
-		setBoundLocation(bp.Get(), bp->getBoundBreakpoints()[0]);
+	BoundLocation loc = getBoundLocation(pNewFirst);
+	{
+		TimeCheckedGuardedArea guard(_bpGuard, "breakpoints");
+		// unless the breakpoint was deleted or changed meanwhile (a change shows its own location)
+		bool listed = false;
+		for (size_t i = 0; i < _breakpointList.size(); i++) {
+			if (_breakpointList[i].Get() == bp.Get())
+				listed = true;
+		}
+		const std::vector<IDebugBoundBreakpoint2 *> & bound = bp->getBoundBreakpoints();
+		if (listed && !bound.empty() && bound[0] == pNewFirst) {
+			setBoundLocation(bp.Get(), loc);
+			writeBreakpointModified(bp.Get());
+		}
 	}
-	else {
-		return S_OK; // the shown address is still bound
-	}
-	WstringBuffer buf;
-	buf.append(L"=breakpoint-modified,bkpt=");
-	bp->printBreakpointInfo(buf);
-	writeStdout(buf.wstr());
+	pNewFirst->Release();
 	return S_OK;
 }
 
