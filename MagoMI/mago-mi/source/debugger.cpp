@@ -485,6 +485,18 @@ static bool setVariableInfo(VariableObject * var, DEBUG_PROPERTY_INFO & info, ID
 	return true;
 }
 
+// whether a value has children now, from its attributes (a variable object's numChild changes only with -var-update,
+// not with -var-assign); true if they can't be read: then the children are listed as the evaluator enumerates them
+static bool hasChildren(IDebugProperty2 * prop) {
+	DEBUG_PROPERTY_INFO info;
+	memset(&info, 0, sizeof(info));
+	if (FAILED(prop->GetPropertyInfo(DEBUGPROP_INFO_ATTRIB, 10, EVAL_TIMEOUT_MS, NULL, 0, &info)))
+		return true;
+	bool res = (info.dwAttrib & DBG_ATTRIB_OBJ_IS_EXPANDABLE) && !(info.dwAttrib & DBG_ATTRIB_VALUE_ERROR);
+	freePropertyInfo(info);
+	return res;
+}
+
 // reads the type, value, path expression and number of children of an evaluated value into a variable object;
 // returns false (with the message in `error`) if the value is an evaluation error
 static bool readVariableInfo(IDebugProperty2 * prop, VariableObject * var, std::wstring & error) {
@@ -742,7 +754,8 @@ void Debugger::handleVarListChildrenCommand(MICommand & cmd) {
 	}
 	ULONG count = 0;
 	IEnumDebugPropertyInfo2 * children = NULL;
-	if (var->getProperty() && SUCCEEDED(var->getProperty()->EnumChildren(VAR_INFO_FIELDS | DEBUGPROP_INFO_PROP, var->radix,
+	// none for a value that has no children: the evaluator lists one for a null pointer, an error
+	if (var->getProperty() && hasChildren(var->getProperty()) && SUCCEEDED(var->getProperty()->EnumChildren(VAR_INFO_FIELDS | DEBUGPROP_INFO_PROP, var->radix,
 			noChildFilter, DBG_ATTRIB_ALL, NULL, EVAL_TIMEOUT_MS, &children)) && children)
 		children->GetCount(&count);
 	// children listed again replace the old ones
@@ -761,7 +774,10 @@ void Debugger::handleVarListChildrenCommand(MICommand & cmd) {
 		}
 		VariableObjectRef child = new VariableObject();
 		std::wstring childName = fromBSTR(info.bstrName);
-		child->exp = childExp(childName);
+		// the pointee of a pointer has no name in the evaluator, and its full name is "*(<parent>)": "*ip" for the
+		// pointer "ip", as in GDB (other children without a name, members that failed early, have no full name)
+		bool pointee = childName.empty() && info.bstrFullName && wcsncmp(info.bstrFullName, L"*(", 2) == 0;
+		child->exp = pointee ? L"*" + var->exp : childExp(childName);
 		child->name = name + L"." + childNamePart(child->exp);
 		child->frame = var->frame;
 		child->expr = child->exp;
@@ -775,7 +791,9 @@ void Debugger::handleVarListChildrenCommand(MICommand & cmd) {
 		freePropertyInfo(info);
 		// a child without a full name from the evaluator: its path is made from the parent's
 		if (child->pathExpr.empty())
-			child->pathExpr = child->exp != childName
+			child->pathExpr = pointee
+				? L"*(" + var->pathExpr + L")"
+				: child->exp != childName
 				? L"(" + var->pathExpr + L")[" + child->exp + L"]"
 				: L"(" + var->pathExpr + L")." + child->exp;
 		_varList.remove(child->name);
