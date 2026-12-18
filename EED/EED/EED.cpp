@@ -296,9 +296,9 @@ namespace MagoEE
         }
         else if ( pparentVal->ObjVal._Type->IsPointer() )
         {
-            // no children for void pointers
+            // no children for void and function pointers
             auto ntype = pparentVal->ObjVal._Type->AsTypeNext()->GetNext();
-            if ( ntype == NULL || ntype->GetBackingTy() == Tvoid )
+            if ( ntype == NULL || ntype->GetBackingTy() == Tvoid || ntype->IsFunction() )
                  return E_FAIL;
 
             if ( ntype->IsReference() || ntype->IsSArray() || ntype->IsDArray() || ntype->IsAArray() )
@@ -435,23 +435,27 @@ namespace MagoEE
             if ( type->IsPointer() )
             {
                 auto ntype = type->AsTypeNext()->GetNext();
-                if ( ntype == NULL || ntype->GetBackingTy() == Tvoid )
+                // a function has no value to show, like void
+                if ( ntype == NULL || ntype->GetBackingTy() == Tvoid || ntype->IsFunction() )
                     result.HasChildren = result.HasRawChildren = false;
 
-                else if ( readAccess && ( type->IsReference() || ntype->IsSArray() || ntype->IsDArray() || ntype->IsAArray() ) )
+                else
                 {
-                    // auto-follow through pointer
-                    pointeeObj._Type = ntype;
-                    pointeeObj.Addr = pparentVal->Value.Addr;
-
-                    HRESULT hr = binder->FillValue( pointeeObj );
-                    if ( hr == S_OK )
+                    if ( readAccess && ( type->IsReference() || ntype->IsSArray() || ntype->IsDArray() || ntype->IsAArray() ) )
                     {
-                        pparentVal = &pointeeObj;
-                        goto L_retry;
+                        // auto-follow through pointer
+                        pointeeObj._Type = ntype;
+                        pointeeObj.Addr = pparentVal->Value.Addr;
+
+                        HRESULT hr = binder->FillValue( pointeeObj );
+                        if ( hr == S_OK )
+                        {
+                            pparentVal = &pointeeObj;
+                            goto L_retry;
+                        }
                     }
+                    result.HasChildren = result.HasRawChildren = !readAccess || pparentVal->Value.Addr != 0;
                 }
-                result.HasChildren = result.HasRawChildren = !readAccess || pparentVal->Value.Addr != 0;
             }
             else if ( ITypeSArray* sa = type->AsTypeSArray() )
             {
@@ -702,6 +706,13 @@ namespace MagoEE
                 NULL, hresult, 0, codeStr + 11, _countof(codeStr) - 11, NULL);
             if ( nRet == 0 )
                 swprintf_s( codeStr + 11, _countof(codeStr) - 11, L"unknown system error" );
+            else
+            {
+                // system messages end with a line break: drop it, the string is shown as a value
+                size_t len = wcslen( codeStr );
+                while ( len > 11 && ( codeStr[len - 1] == L'\r' || codeStr[len - 1] == L'\n' || codeStr[len - 1] == L' ' ) )
+                    codeStr[--len] = 0;
+            }
         }
         else
         {
