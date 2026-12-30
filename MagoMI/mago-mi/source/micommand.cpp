@@ -68,6 +68,7 @@ static MiCommandInfo MI_COMMANDS[] = {
 	MiCommandInfo(CMD_GDB_EXIT, "-gdb-exit", "quit", "quit debugger"),
 	MiCommandInfo(CMD_HELP, NULL, "help", ""),
 	MiCommandInfo(CMD_EXEC_RUN, "-exec-run", "run", "start program execution"),
+	MiCommandInfo(CMD_EXEC_ARGUMENTS, "-exec-arguments", NULL, "set arguments of the program for its next start"),
 	MiCommandInfo(CMD_EXEC_CONTINUE, "-exec-continue", "continue", "continue program execution"),
 	MiCommandInfo(CMD_EXEC_INTERRUPT, "-exec-interrupt", "interrupt", "interrupt program which is being running"),
 	MiCommandInfo(CMD_EXEC_FINISH, "-exec-finish", "finish", "step out from function"),

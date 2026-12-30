@@ -373,6 +373,28 @@ void Debugger::onInputLine(std::wstring &s) {
 		writeStdout(L"&\".gdbinit: No such file or directory.\\n\"");
 		writeErrorMessage(cmd.requestId, L".gdbinit: No such file or directory.");
 		break;
+	case CMD_EXEC_ARGUMENTS:
+		{
+			if (_loadCalled) {
+				// the program was created with its command line when it was loaded
+				writeErrorMessage(cmd.requestId, L"-exec-arguments must precede -file-exec-and-symbols");
+				break;
+			}
+			// like GDB: the text isn't parsed here; the program's runtime splits it as any command line
+			std::wstring text = cmd.tail;
+			// except for the option --thread-group ID of all MI commands (sent by Eclipse CDT)
+			std::wstring name;
+			std::wstring rest = text;
+			if (parseIdentifier(rest, name) && name == L"--thread-group") {
+				skipWhiteSpace(rest);
+				size_t end = rest.find(L' ');
+				text = end == std::wstring::npos ? std::wstring() : rest.substr(end + 1);
+				skipWhiteSpace(text);
+			}
+			params.setArgsText(text);
+			writeResultMessage(cmd.requestId, L"done");
+		}
+		break;
 	case CMD_FILE_EXEC_AND_SYMBOLS:
 		{
 			if (cmd.unnamedValues.size() != 1) {
@@ -1418,14 +1440,11 @@ bool Debugger::load(uint64_t requestId, bool synchronous) {
 		writeErrorMessage(requestId, std::wstring(L"Executable file not found: ") + params.exename);
 		return false;
 	}
-	WstringBuffer cmdline;
-	cmdline.appendCommandLineParameter(params.exename);
-	for (unsigned i = 0; i < params.args.size(); i++)
-		cmdline.appendCommandLineParameter(params.args[i]);
+	std::wstring arguments = params.argumentsText();
 
 	HRESULT hr = _engine->Launch(
 		params.exename.c_str(), //LPCOLESTR             pszExe,
-		params.argCount() ? cmdline.c_str() : NULL, //LPCOLESTR             pszArgs,
+		arguments.empty() ? NULL : arguments.c_str(), //LPCOLESTR             pszArgs,
 		params.dir.c_str(), //LPCOLESTR             pszDir,
 		params.tty.c_str()
 		);

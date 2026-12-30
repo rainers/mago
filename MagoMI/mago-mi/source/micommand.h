@@ -16,6 +16,7 @@ enum MiCommandId {
 	CMD_GDB_EXIT, // -gdb-exit quit
 	CMD_HELP, // help
 	CMD_EXEC_RUN, // run -exec-run
+	CMD_EXEC_ARGUMENTS, // -exec-arguments
 	CMD_EXEC_CONTINUE, // continue -exec-continue
 	CMD_EXEC_INTERRUPT, // interrupt -exec-interrupt
 	CMD_EXEC_FINISH, // finish -exec-finish
