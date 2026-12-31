@@ -79,6 +79,7 @@ Supported subset of GDB MI commands
 	mago-mi: GDB and GDB-MI compatible interfaces for MAGO debugger.
 	
 	-exec-run [--start]     - start program execution
+	-exec-arguments ARGS    - set arguments of the program, before -file-exec-and-symbols
 	-exec-continue          - continue program execution
 	-exec-interrupt         - interrupt program which is being running
 	-exec-next              - step over

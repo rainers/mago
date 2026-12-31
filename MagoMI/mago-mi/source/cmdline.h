@@ -12,6 +12,8 @@ extern "C" void parseCommandLine(int argc, wchar_t *argv[]);
 struct ExecutableInfo {
 	std::wstring exename;
 	wstring_vector args;
+	/// arguments set by -exec-arguments: passed to the program as they are
+	std::wstring argsText;
 	std::wstring dir;
 	std::wstring logFile;
 	std::wstring logLevel;
@@ -28,6 +30,10 @@ struct ExecutableInfo {
 	void setExecutable(std::wstring exe);
 	void setDir(std::wstring directory);
 	void addArg(std::wstring param);
+	/// replaces all arguments by the text of a command line without the program
+	void setArgsText(std::wstring text);
+	/// the arguments as text for the engine, which adds the program before them
+	std::wstring argumentsText();
 	void setTty(std::wstring tty);
 	void dumpParams();
 

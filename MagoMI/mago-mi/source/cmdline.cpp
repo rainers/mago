@@ -35,6 +35,7 @@ void ExecutableInfo::clear() {
 	exename.clear();
 	dir.clear();
 	args.clear();
+	argsText.clear();
 }
 
 ExecutableInfo::~ExecutableInfo() {
@@ -71,6 +72,20 @@ void ExecutableInfo::setTty(std::wstring tty) {
 
 void ExecutableInfo::addArg(std::wstring param) {
 	args.push_back(param);
+}
+
+void ExecutableInfo::setArgsText(std::wstring text) {
+	args.clear();
+	argsText = text;
+}
+
+std::wstring ExecutableInfo::argumentsText() {
+	if (!argsText.empty())
+		return argsText;
+	WstringBuffer buf;
+	for (size_t i = 0; i < args.size(); i++)
+		buf.appendCommandLineParameter(args[i]);
+	return buf.wstr();
 }
 
 void ExecutableInfo::dumpParams() {
